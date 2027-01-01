@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.9
+
+### Maintenance
+- Kept a package manager's packages listed when its refresh fails, and reported backends that crash instead of silently dropping them.
+- Refreshed the package list after an uninstall even when another refresh was already running.
+- Showed the complete uninstall log when a package manager prints text that is not valid UTF-8.
+- Changed the uninstall dialog title once the uninstall finishes or fails, and showed a message when the startup refresh has problems.
+- Fixed wrong or missing application icons for desktop files that define extra actions.
+
 ## 0.1.8
 
 ### Maintenance

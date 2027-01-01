@@ -17,6 +17,8 @@ This document defines the architectural invariants, module boundaries, and devel
 
 3. **Race-Free State & RAII Busy Guards**
    - `AppState` uses RAII guards for `is_refreshing` and `is_operating` so busy flags always clear on completion, error, cancellation, or panic.
+   - A backend that fails or panics is reported as `BackendStatus::Failed`; its already listed packages stay visible and the result is never written to the cache.
+   - Work that invalidates a running refresh (an uninstall) calls `AppState::queue_refresh` so the refresh starts over instead of being dropped.
    - Startup disk cache streaming checks a monotonic refresh generation counter before every splice and state write so a live refresh is never overwritten by stale cache chunks.
    - Missing optional package managers (`BackendError::Unavailable`) are represented explicitly as `BackendStatus::Unavailable` and are not treated as refresh failures.
 

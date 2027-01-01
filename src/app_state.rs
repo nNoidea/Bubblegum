@@ -1,8 +1,8 @@
 use crate::backends::{Backend, BackendData, BackendError, get_all_backends};
-use crate::models::{Package, PackageManager};
+use crate::models::{Package, PackageManager, Repository};
 
 use gtk4::gio;
-use gtk4::gio::prelude::ListModelExt;
+use gtk4::gio::prelude::{ListModelExt, ListModelExtManual};
 use gtk4::glib;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -66,6 +66,22 @@ impl RefreshSummary {
     }
 }
 
+fn failure_text(err: &BackendError) -> String {
+    match err {
+        BackendError::CommandFailed {
+            program,
+            status,
+            stderr,
+        } if stderr.trim().is_empty() => format!("{program} exited with {status}"),
+        BackendError::CommandFailed {
+            program,
+            status,
+            stderr,
+        } => format!("{program} exited with {status}: {}", stderr.trim()),
+        other => other.to_string(),
+    }
+}
+
 pub fn sort_packages(packages: &mut [Package]) {
     packages.sort_by(|a, b| {
         a.is_dependency
@@ -82,6 +98,7 @@ pub struct AppState {
     pub backend_statuses: Arc<Mutex<HashMap<PackageManager, BackendStatus>>>,
     pub is_refreshing: Arc<AtomicBool>,
     pub is_operating: Arc<AtomicBool>,
+    refresh_again: Arc<AtomicBool>,
     refresh_generation: Arc<AtomicU64>,
     backends: Vec<Arc<dyn Backend>>,
     cached_snapshot: Arc<Mutex<Option<crate::cache::AppCache>>>,
@@ -111,6 +128,7 @@ impl AppState {
             backend_statuses: Arc::new(Mutex::new(initial_statuses)),
             is_refreshing: Arc::new(AtomicBool::new(false)),
             is_operating: Arc::new(AtomicBool::new(false)),
+            refresh_again: Arc::new(AtomicBool::new(false)),
             refresh_generation: Arc::new(AtomicU64::new(0)),
             backends,
             cached_snapshot: Arc::new(Mutex::new(None)),
@@ -292,6 +310,34 @@ impl AppState {
         lock_mutex(&self.backend_statuses).clone()
     }
 
+    /// Ask the running refresh to start over when it finishes, because what it already read may be
+    /// out of date. Returns `false` when no refresh is running; the caller then starts one.
+    pub fn queue_refresh(&self) -> bool {
+        let running = self.is_refreshing();
+        if running {
+            self.refresh_again.store(true, Ordering::SeqCst);
+        }
+        running
+    }
+
+    fn listed_packages(&self, manager: &PackageManager) -> Vec<Package> {
+        self.packages
+            .iter::<glib::BoxedAnyObject>()
+            .filter_map(Result::ok)
+            .map(|obj| obj.borrow::<Package>().clone())
+            .filter(|p| p.manager == *manager)
+            .collect()
+    }
+
+    fn listed_repositories(&self, manager: &PackageManager) -> Vec<Repository> {
+        self.repositories
+            .iter::<glib::BoxedAnyObject>()
+            .filter_map(Result::ok)
+            .map(|obj| obj.borrow::<Repository>().clone())
+            .filter(|r| r.manager == *manager)
+            .collect()
+    }
+
     pub async fn fetch_all(&self) -> Option<RefreshSummary> {
         if self.is_refreshing.swap(true, Ordering::SeqCst) {
             // Already refreshing, prevent overlapping refresh
@@ -302,6 +348,16 @@ impl AppState {
         self.refresh_generation.fetch_add(1, Ordering::SeqCst);
         let _guard = AtomicFlagGuard(Arc::clone(&self.is_refreshing));
 
+        loop {
+            self.refresh_again.store(false, Ordering::SeqCst);
+            let summary = self.fetch_once().await;
+            if !self.refresh_again.load(Ordering::SeqCst) {
+                return Some(summary);
+            }
+        }
+    }
+
+    async fn fetch_once(&self) -> RefreshSummary {
         // Mark backends as loading
         {
             let mut statuses = lock_mutex(&self.backend_statuses);
@@ -313,65 +369,48 @@ impl AppState {
         let mut tasks = Vec::new();
         for backend in &self.backends {
             let b = Arc::clone(backend);
-            tasks.push(task::spawn_blocking(move || {
-                let mgr = b.manager();
-                let res = b.refresh();
-                (mgr, res)
-            }));
+            tasks.push((backend.manager(), task::spawn_blocking(move || b.refresh())));
         }
 
         let mut all_pkgs = Vec::new();
         let mut all_repos = Vec::new();
         let mut new_statuses = HashMap::new();
 
-        for t in tasks {
-            if let Ok((mgr, res)) = t.await {
-                match res {
-                    Ok(BackendData {
-                        mut packages,
-                        mut repositories,
-                    }) => {
-                        let p_count = packages.len();
-                        let r_count = repositories.len();
-                        all_pkgs.append(&mut packages);
-                        all_repos.append(&mut repositories);
-                        new_statuses.insert(
-                            mgr,
-                            BackendStatus::Loaded {
-                                package_count: p_count,
-                                repo_count: r_count,
-                            },
-                        );
+        for (mgr, t) in tasks {
+            let res = t.await.unwrap_or_else(|e| {
+                Err(BackendError::Io {
+                    detail: format!("backend task failed: {e}"),
+                })
+            });
+            let status = match res {
+                Ok(BackendData {
+                    mut packages,
+                    mut repositories,
+                }) => {
+                    let status = BackendStatus::Loaded {
+                        package_count: packages.len(),
+                        repo_count: repositories.len(),
+                    };
+                    for p in &mut packages {
+                        p.icon = crate::ui::resolve_icon_name(p.icon.as_deref());
                     }
-                    Err(BackendError::Unavailable { program }) => {
-                        new_statuses.insert(
-                            mgr,
-                            BackendStatus::Unavailable {
-                                reason: format!("{program} not found"),
-                            },
-                        );
-                    }
-                    Err(BackendError::CommandFailed {
-                        program,
-                        status,
-                        stderr,
-                    }) => {
-                        let err_msg = if stderr.is_empty() {
-                            format!("{program} exited with {status}")
-                        } else {
-                            format!("{program} exited with {status}: {}", stderr.trim())
-                        };
-                        new_statuses.insert(mgr, BackendStatus::Failed { error: err_msg });
-                    }
-                    Err(err) => {
-                        new_statuses.insert(mgr, BackendStatus::Failed { error: err.to_string() });
+                    all_pkgs.append(&mut packages);
+                    all_repos.append(&mut repositories);
+                    status
+                }
+                Err(BackendError::Unavailable { program }) => BackendStatus::Unavailable {
+                    reason: format!("{program} not found"),
+                },
+                Err(err) => {
+                    // A failed refresh says nothing about what is installed: keep what is listed.
+                    all_pkgs.append(&mut self.listed_packages(&mgr));
+                    all_repos.append(&mut self.listed_repositories(&mgr));
+                    BackendStatus::Failed {
+                        error: failure_text(&err),
                     }
                 }
-            }
-        }
-
-        for p in &mut all_pkgs {
-            p.icon = crate::ui::resolve_icon_name(p.icon.as_deref());
+            };
+            new_statuses.insert(mgr, status);
         }
 
         sort_packages(&mut all_pkgs);
@@ -430,7 +469,7 @@ impl AppState {
             .await;
         }
 
-        Some(summary)
+        summary
     }
 
     pub async fn check_uninstall_impact(&self, package: &Package) -> Result<Vec<String>, BackendError> {
@@ -503,7 +542,6 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{PackageManager, Repository};
     use crate::test_util::TestTempDir;
     use gtk4::glib::object::Cast;
 
@@ -694,6 +732,118 @@ mod tests {
                 Some(BackendStatus::Unavailable { .. })
             ));
         });
+    }
+
+    /// Backend whose refresh runs a closure, told how many times it was called before.
+    struct ScriptedBackend<F> {
+        manager: PackageManager,
+        calls: std::sync::atomic::AtomicUsize,
+        refresh: F,
+    }
+
+    impl<F> ScriptedBackend<F>
+    where
+        F: Fn(usize) -> Result<BackendData, BackendError> + Send + Sync,
+    {
+        fn new(manager: PackageManager, refresh: F) -> Arc<Self> {
+            Arc::new(Self {
+                manager,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                refresh,
+            })
+        }
+    }
+
+    impl<F> Backend for ScriptedBackend<F>
+    where
+        F: Fn(usize) -> Result<BackendData, BackendError> + Send + Sync,
+    {
+        fn manager(&self) -> PackageManager {
+            self.manager.clone()
+        }
+
+        fn refresh(&self) -> Result<BackendData, BackendError> {
+            (self.refresh)(self.calls.fetch_add(1, Ordering::SeqCst))
+        }
+
+        fn uninstall(&self, _package: &Package) -> Result<(), BackendError> {
+            Ok(())
+        }
+    }
+
+    fn only_package(name: &str) -> BackendData {
+        BackendData {
+            packages: vec![make_test_package(name, false, None)],
+            repositories: vec![],
+        }
+    }
+
+    fn listed_names(state: &AppState) -> Vec<String> {
+        let packages = state.listed_packages(&PackageManager::Dnf);
+        packages.into_iter().map(|p| p.name).collect()
+    }
+
+    #[tokio::test]
+    async fn test_panicking_backend_is_reported_and_never_cached() {
+        let temp_dir = TestTempDir::new("panicking_backend");
+        let cache_file = temp_dir.join("cache.json");
+        let state = AppState::with_backends(vec![
+            ScriptedBackend::new(PackageManager::Dnf, |_| panic!("boom")),
+            ScriptedBackend::new(PackageManager::Cargo, |_| Ok(BackendData::default())),
+        ]);
+        state.set_custom_cache_path(Some(cache_file.clone()));
+
+        let summary = state.fetch_all().await.unwrap();
+        assert!(!summary.is_all_successful());
+        assert!(summary.failures_summary().contains("DNF failed"));
+        assert!(!cache_file.exists(), "a partial list must not be cached as complete");
+    }
+
+    #[tokio::test]
+    async fn test_failed_refresh_keeps_listed_packages() {
+        let temp_dir = TestTempDir::new("failed_refresh_keeps");
+        let state = AppState::with_backends(vec![ScriptedBackend::new(PackageManager::Dnf, |call| {
+            if call == 0 {
+                Ok(only_package("kept"))
+            } else {
+                Err(BackendError::Io {
+                    detail: "locked".to_string(),
+                })
+            }
+        })]);
+        state.set_custom_cache_path(Some(temp_dir.join("cache.json")));
+
+        state.fetch_all().await.unwrap();
+        let summary = state.fetch_all().await.unwrap();
+        assert!(!summary.is_all_successful());
+        assert_eq!(listed_names(&state), ["kept"]);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_queued_during_refresh_runs_again() {
+        let temp_dir = TestTempDir::new("queued_refresh");
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let gates = Mutex::new(Some((started_tx, finish_rx)));
+        let state = AppState::with_backends(vec![ScriptedBackend::new(PackageManager::Dnf, move |call| {
+            if let Some((started, finish)) = gates.lock().unwrap().take() {
+                started.send(()).unwrap();
+                finish.recv().unwrap();
+            }
+            Ok(only_package(if call == 0 { "stale" } else { "fresh" }))
+        })]);
+        state.set_custom_cache_path(Some(temp_dir.join("cache.json")));
+        assert!(!state.queue_refresh(), "nothing to queue behind");
+
+        let uninstall_finishes = async {
+            started_rx.await.unwrap();
+            assert!(state.queue_refresh());
+            finish_tx.send(()).unwrap();
+        };
+        let (summary, ()) = tokio::join!(state.fetch_all(), uninstall_finishes);
+        assert!(summary.is_some());
+        assert_eq!(listed_names(&state), ["fresh"]);
+        assert!(!state.is_refreshing());
     }
 
     #[test]

@@ -5,7 +5,7 @@ Unified package manager GUI for **DNF**, **Flatpak**, and **Cargo** (Rust, GTK4 
 ## Build, Test & Install
 
 - Fast compile check: `make check`
-- Targeted Rust test(s): `cargo test <test_name>`
+- Targeted Rust test(s): `./scripts/headless.sh cargo test <test_name>` (GTK tests refuse to run on the real desktop)
 - Repo-wide guards (privacy, architecture, integrity, docs + self-tests): `make guard`
 - Full quality gate (`guard` + script tests + `fmt` + `clippy` + `cargo test`): `make test`
 - Build & install locally: `make build` / `make install`

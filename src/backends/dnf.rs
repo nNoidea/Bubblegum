@@ -65,14 +65,20 @@ impl DnfBackend {
 }
 
 pub fn parse_desktop_file_content(content: &str) -> Option<String> {
+    // Later groups, such as `[Desktop Action new-window]`, have icons of their own.
+    let entry = content
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['));
+
     let mut icon = None;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == "NoDisplay=true" || trimmed == "Hidden=true" {
-            return None;
-        }
-        if let Some(rest) = trimmed.strip_prefix("Icon=") {
-            icon = Some(rest.trim().to_string());
+    for (key, value) in entry.filter_map(|line| line.split_once('=')) {
+        match (key.trim_end(), value.trim_start()) {
+            ("NoDisplay" | "Hidden", "true") => return None,
+            ("Icon", name) => icon = Some(name.to_string()),
+            _ => {}
         }
     }
     icon
@@ -416,6 +422,14 @@ mod tests {
 
         let desktop_no_icon = "[Desktop Entry]\nName=NoIcon\nType=Application\n";
         assert_eq!(parse_desktop_file_content(desktop_no_icon), None);
+    }
+
+    #[test]
+    fn test_parse_desktop_file_ignores_other_groups() {
+        let content = "[Desktop Entry]\nName=Browser\nIcon=browser\n\n\
+                       [Desktop Action private]\nIcon=private-mask\nNoDisplay=true\n";
+        assert_eq!(parse_desktop_file_content(content), Some("browser".to_string()));
+        assert_eq!(parse_desktop_file_content("[Other]\nIcon=wrong\n"), None);
     }
 
     #[test]

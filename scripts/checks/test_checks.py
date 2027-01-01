@@ -19,7 +19,7 @@ import check_privacy
 import check_protected_branch
 import check_release_changelog
 import check_repo_integrity
-from common import RepoContext
+from common import RepoContext, rust_production_code, strip_rust_comments_and_strings
 
 
 def make_temp_repo(files: dict[str, str | bytes]) -> tuple[tempfile.TemporaryDirectory[str], RepoContext]:
@@ -141,11 +141,106 @@ class ArchitectureCheckTest(unittest.TestCase):
         finally:
             tmp.cleanup()
 
+    def test_inline_test_items_do_not_hide_production_code(self) -> None:
+        source = (
+            "#[cfg(test)]\n"
+            "use std::sync::atomic::Ordering;\n"
+            "struct S {\n"
+            "    #[cfg(test)]\n"
+            "    calls: usize,\n"
+            "    real: u8,\n"
+            "}\n"
+            "impl S {\n"
+            "    #[cfg(test)]\n"
+            "    #[allow(dead_code)]\n"
+            "    pub(crate) fn helper(&self) { test_only(\"}\"); }\n"
+            "    fn prod(&self) { let _ = std::process::Command::new(\"dnf\"); }\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests { fn t() { let _ = tokio::runtime::Runtime::new(); } }\n"
+        )
+        code = rust_production_code(source)
+        self.assertEqual(len(source), len(code))
+        self.assertIn("real: u8", code)
+        self.assertIn("Command::new(", code)
+        for hidden in ("Ordering", "calls", "helper", "test_only", "Runtime::new"):
+            self.assertNotIn(hidden, code)
+
+        tmp, ctx = make_temp_repo({"ARCHITECTURE.md": "service.rs\n", "src/service.rs": source})
+        try:
+            violations = check_architecture.run(ctx)
+            self.assertEqual(1, len(violations), violations)
+            self.assertIn("Command::new", violations[0])
+        finally:
+            tmp.cleanup()
+
+    def test_masking_handles_urls_raw_strings_chars_and_lifetimes(self) -> None:
+        source = (
+            'let a = "https://example.com/{"; keep_one();\n'
+            'let b = r#"quote " and // slashes"#; keep_two();\n'
+            "let c = '\"'; let d = '{'; keep_three::<'static>();\n"
+            "/* outer /* nested */ hidden() */ keep_four(); // hidden()\n"
+        )
+        code = strip_rust_comments_and_strings(source)
+        self.assertEqual(len(source), len(code))
+        for kept in ("keep_one", "keep_two", "keep_three::<'static>", "keep_four"):
+            self.assertIn(kept, code)
+        for hidden in ("example.com", "slashes", "hidden", "{"):
+            self.assertNotIn(hidden, code)
+
+    def test_forbids_panicking_print_macros_outside_cli(self) -> None:
+        tmp, ctx = make_temp_repo({
+            "ARCHITECTURE.md": "main.rs cli.rs ui.rs\n",
+            "src/main.rs": 'fn main() { eprintln!("no runtime"); }\n',
+            "src/cli.rs": 'fn help() { println!("usage"); }\n',
+            "src/ui.rs": (
+                'fn draw() { println!("loaded"); }\n'
+                '#[cfg(test)]\nmod tests { fn t() { println!("fine in tests"); } }\n'
+            ),
+        })
+        try:
+            violations = check_architecture.run(ctx)
+            self.assertEqual(1, len(violations), violations)
+            self.assertIn("src/ui.rs: print!/eprintln!", violations[0])
+        finally:
+            tmp.cleanup()
+
+    def test_gtk_tests_must_not_skip_silently(self) -> None:
+        tmp, ctx = make_temp_repo({
+            "ARCHITECTURE.md": "ui.rs\n",
+            "src/ui.rs": (
+                "fn prod() { if gtk::is_initialized_main_thread() {} }\n"
+                "#[cfg(test)]\nmod tests {\n"
+                "    fn t() { if gtk::is_initialized_main_thread() { build(); } }\n"
+                "    fn ok() { run_gtk_test(|| build()); }\n"
+                "}\n"
+            ),
+        })
+        try:
+            violations = check_architecture.run(ctx)
+            self.assertEqual(1, len(violations), violations)
+            self.assertIn("run_gtk_test", violations[0])
+        finally:
+            tmp.cleanup()
+
+    def test_forbids_truncating_line_streams(self) -> None:
+        tmp, ctx = make_temp_repo({
+            "ARCHITECTURE.md": "runner.rs\n",
+            "src/runner.rs": "fn a() { for l in r.lines().map_while(Result::ok) {} }\n",
+        })
+        try:
+            violations = check_architecture.run(ctx)
+            self.assertEqual(1, len(violations), violations)
+            self.assertIn("map_while", violations[0])
+        finally:
+            tmp.cleanup()
+
 
 class RepoIntegrityCheckTest(unittest.TestCase):
     def test_catches_missing_lints_workflows_and_hooks(self) -> None:
         tmp, ctx = make_temp_repo({
             "Cargo.toml": '[package]\nname = "bubblegum"\nversion = "0.1.6"\n',
+            "Makefile": "test:\n\tcargo test\n",
             "README.md": "Requires gtk3\n",
             "CHANGELOG.md": "# Changelog\n\n## 0.1.5\n- Old\n",
             "data/com.github.Bubblegum.desktop": "[Desktop Entry]\nName=Bubblegum\n",
@@ -162,6 +257,8 @@ class RepoIntegrityCheckTest(unittest.TestCase):
             self.assertIn("unsafe_code", joined)
             self.assertIn("unwrap_used", joined)
             self.assertIn("rustfmt.toml", joined)
+            self.assertIn("Makefile must run cargo test through scripts/headless.sh", joined)
+            self.assertIn("ci.yml must run cargo test through scripts/headless.sh", joined)
             self.assertIn("README.md must not reference gtk3", joined)
             self.assertIn("CHANGELOG.md is missing a '## 0.1.6'", joined)
             self.assertIn("not executable", joined)

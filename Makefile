@@ -48,20 +48,20 @@ test:
 	@cargo fmt --all -- --check
 	@cargo check --all-targets
 	@cargo clippy --all-targets --all-features --locked -- -D warnings
-	@GSK_RENDERER=cairo GTK_A11Y=none cargo test --all-targets --all-features --locked
+	@./scripts/headless.sh cargo test --all-targets --all-features --locked
 	@printf "\n\033[1;32m✓ All quality gates passed.\033[0m\n"
 
 check:
 	cargo check --all-targets
 
 coverage:
-	cargo tarpaulin --out Stdout --out Html --output-dir target/tarpaulin
+	./scripts/headless.sh cargo tarpaulin --out Stdout --out Html --output-dir target/tarpaulin
 
 coverage-check:
-	cargo tarpaulin --fail-under 35 --out Stdout
+	./scripts/headless.sh cargo tarpaulin --fail-under 35 --out Stdout
 
 coverage-html:
-	cargo tarpaulin --out Html --output-dir target/tarpaulin
+	./scripts/headless.sh cargo tarpaulin --out Html --output-dir target/tarpaulin
 	@echo "Coverage report generated at: target/tarpaulin/tarpaulin-report.html"
 
 install: build

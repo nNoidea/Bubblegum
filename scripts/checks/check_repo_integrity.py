@@ -84,6 +84,10 @@ def run(ctx: RepoContext) -> list[str]:
         elif not os.access(hook_path, os.X_OK):
             violations.append(f"[integrity] Git hook is not executable: {hook}")
 
+    makefile = ctx.read_text("Makefile")
+    if makefile is not None and "./scripts/headless.sh cargo test" not in makefile:
+        violations.append("[integrity] Makefile must run cargo test through scripts/headless.sh")
+
     # 7. CI workflow invariants
     for wf_name in ("ci.yml", "release.yml"):
         rel = f".github/workflows/{wf_name}"
@@ -93,6 +97,8 @@ def run(ctx: RepoContext) -> list[str]:
             continue
         if "scripts/checks/run.py" not in content:
             violations.append(f"[integrity] {rel} must run scripts/checks/run.py")
+        if "./scripts/headless.sh cargo test" not in content:
+            violations.append(f"[integrity] {rel} must run cargo test through scripts/headless.sh")
         if "libgtk-4-dev libadwaita-1-dev" not in content:
             violations.append(f"[integrity] {rel} must install libgtk-4-dev libadwaita-1-dev")
         if "cargo clippy" not in content or "-D warnings" not in content:

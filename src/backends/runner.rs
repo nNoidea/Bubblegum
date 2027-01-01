@@ -19,6 +19,26 @@ pub trait CommandRunner: Send + Sync {
     ) -> Result<CommandOutput, BackendError>;
 }
 
+/// Pass each line of `pipe` to `on_line` until the stream ends, and return everything read.
+///
+/// Bytes that are not UTF-8 are replaced, never skipped: stopping early would hide the rest of the
+/// log and block the child on a full pipe.
+fn forward_lines(pipe: impl std::io::Read, on_line: &(dyn Fn(&str) + Send + Sync)) -> String {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(pipe);
+    let mut collected = String::new();
+    let mut raw = Vec::new();
+    while reader.read_until(b'\n', &mut raw).is_ok_and(|read| read > 0) {
+        let text = String::from_utf8_lossy(&raw);
+        let line = text.trim_end_matches(['\n', '\r']);
+        on_line(line);
+        collected.push_str(line);
+        collected.push('\n');
+        raw.clear();
+    }
+    collected
+}
+
 pub struct SystemCommandRunner;
 
 impl CommandRunner for SystemCommandRunner {
@@ -86,33 +106,9 @@ impl CommandRunner for SystemCommandRunner {
         let mut stderr_buf = String::new();
 
         std::thread::scope(|s| {
-            let t_stdout = s.spawn(|| {
-                let mut out_str = String::new();
-                if let Some(pipe) = stdout {
-                    use std::io::BufRead;
-                    let reader = std::io::BufReader::new(pipe);
-                    for l in reader.lines().map_while(Result::ok) {
-                        on_line(&l);
-                        out_str.push_str(&l);
-                        out_str.push('\n');
-                    }
-                }
-                out_str
-            });
+            let t_stdout = s.spawn(|| stdout.map(|pipe| forward_lines(pipe, on_line)).unwrap_or_default());
 
-            let t_stderr = s.spawn(|| {
-                let mut err_str = String::new();
-                if let Some(pipe) = stderr {
-                    use std::io::BufRead;
-                    let reader = std::io::BufReader::new(pipe);
-                    for l in reader.lines().map_while(Result::ok) {
-                        on_line(&l);
-                        err_str.push_str(&l);
-                        err_str.push('\n');
-                    }
-                }
-                err_str
-            });
+            let t_stderr = s.spawn(|| stderr.map(|pipe| forward_lines(pipe, on_line)).unwrap_or_default());
 
             stdout_buf = t_stdout.join().unwrap_or_default();
             stderr_buf = t_stderr.join().unwrap_or_default();
@@ -362,6 +358,21 @@ mod tests {
         let collected = lines.lock().unwrap().clone();
         assert!(collected.contains(&"hello".to_string()));
         assert!(collected.contains(&"world".to_string()));
+    }
+
+    #[test]
+    fn test_system_runner_streaming_survives_invalid_utf8() {
+        let runner = SystemCommandRunner;
+        let lines = std::sync::Mutex::new(Vec::new());
+        let script = "printf 'first\\n\\377bad\\nlast\\n'; printf '\\377\\nerr last\\n' >&2";
+        let out = runner
+            .run_streaming("sh", &["-c", script], &|line| {
+                lines.lock().unwrap().push(line.to_string())
+            })
+            .unwrap();
+        assert_eq!(out.stdout, "first\n\u{fffd}bad\nlast\n");
+        assert_eq!(out.stderr, "\u{fffd}\nerr last\n");
+        assert_eq!(lines.lock().unwrap().len(), 5);
     }
 
     #[test]

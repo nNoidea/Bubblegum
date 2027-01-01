@@ -1,4 +1,4 @@
-use crate::app_state::AppState;
+use crate::app_state::{AppState, RefreshSummary};
 use crate::backends::BackendError;
 use crate::models::{Package, Repository};
 use adw::prelude::*;
@@ -149,6 +149,17 @@ pub fn configure_icon_theme(theme: &gtk::IconTheme) {
     theme.add_search_path("assets");
 }
 
+fn refresh_toast_text(summary: &RefreshSummary) -> String {
+    if summary.is_all_successful() {
+        format!(
+            "Refreshed successfully ({} packages, {} repositories)",
+            summary.total_packages, summary.total_repositories
+        )
+    } else {
+        format!("Refresh issues: {}", summary.failures_summary())
+    }
+}
+
 pub fn build_window(app: &adw::Application, state: AppState) {
     if let Some(display) = gtk::gdk::Display::default() {
         let theme = gtk::IconTheme::for_display(&display);
@@ -183,15 +194,7 @@ pub fn build_window(app: &adw::Application, state: AppState) {
                 let summary_opt = state.fetch_all().await;
                 btn.set_sensitive(true);
                 if let Some(summary) = summary_opt {
-                    let toast_msg = if summary.is_all_successful() {
-                        format!(
-                            "Refreshed successfully ({} packages, {} repositories)",
-                            summary.total_packages, summary.total_repositories
-                        )
-                    } else {
-                        format!("Refresh issues: {}", summary.failures_summary())
-                    };
-                    show_toast(&overlay, &active_t, adw::Toast::new(&toast_msg));
+                    show_toast(&overlay, &active_t, adw::Toast::new(&refresh_toast_text(&summary)));
                 }
             });
         }
@@ -294,12 +297,16 @@ pub fn build_window(app: &adw::Application, state: AppState) {
     glib::spawn_future_local(async move {
         state_clone.stream_cache_realtime().await;
 
-        state_clone.fetch_all().await;
-        println!(
-            "Loaded {} packages and {} repositories",
-            state_clone.packages.n_items(),
-            state_clone.repositories.n_items()
-        );
+        // A refresh nobody asked for only speaks up when something went wrong.
+        if let Some(summary) = state_clone.fetch_all().await
+            && !summary.is_all_successful()
+        {
+            show_toast(
+                &toast_overlay,
+                &active_toast,
+                adw::Toast::new(&refresh_toast_text(&summary)),
+            );
+        }
 
         // Wait a single frame to allow SingleSelection to populate, then reliably clear it.
         glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
@@ -585,6 +592,7 @@ pub fn open_uninstall_log_dialog(
     dialog.present(Some(parent));
 
     let state_exec = state;
+    let dialog_weak = dialog.downgrade();
 
     glib::spawn_future_local(async move {
         let result = state_exec
@@ -598,13 +606,26 @@ pub fn open_uninstall_log_dialog(
         ok_label.set_text("OK");
         ok_btn.set_sensitive(true);
 
+        let title = if result.is_ok() {
+            "Uninstalled"
+        } else {
+            "Uninstall Failed"
+        };
+        window_title.set_title(title);
+        if let Some(dialog) = dialog_weak.upgrade() {
+            dialog.set_title(title);
+        }
+
         if let Err(err) = result {
             let mut end_iter = text_buffer.end_iter();
             text_buffer.insert(&mut end_iter, &format!("\n[Error]: {}\n", err));
         }
 
         // Refresh only once the uninstall has finished, even if the dialog was closed early.
-        if let Some(btn) = &refresh_btn_clone {
+        // A refresh that is already running may have read the package list too early.
+        if !state_exec.queue_refresh()
+            && let Some(btn) = &refresh_btn_clone
+        {
             btn.emit_clicked();
         }
     });
@@ -1582,6 +1603,10 @@ mod tests {
             assert_eq!(scrolled.max_content_height(), 200);
             assert!(!scrolled.vexpands());
 
+            // Activating a row moves the focus, which needs a window.
+            let window = gtk::Window::new();
+            window.set_child(Some(scrolled));
+
             let child = scrolled.child().expect("scrolled has child");
             let list_box_widget = if let Some(viewport) = child.downcast_ref::<gtk::Viewport>() {
                 viewport.child().expect("viewport has child")
@@ -1618,7 +1643,7 @@ mod tests {
 
             // Use an empty backend list so the test never spawns real system commands.
             let state = AppState::with_backends(vec![]);
-            let parent = gtk::Window::new();
+            let parent = adw::Window::new();
             let refresh_btn = gtk::Button::new();
             let pkg = Package {
                 id: "test-pkg".to_string(),
@@ -1635,7 +1660,19 @@ mod tests {
                 branch: None,
                 scope: None,
             };
-            open_uninstall_log_dialog(&parent, state, pkg, Some(&refresh_btn));
+            let refreshes = Rc::new(std::cell::Cell::new(0));
+            let counter = Rc::clone(&refreshes);
+            refresh_btn.connect_clicked(move |_| counter.set(counter.get() + 1));
+            open_uninstall_log_dialog(parent.upcast_ref(), state, pkg, Some(&refresh_btn));
+            let dialog = adw::prelude::AdwWindowExt::visible_dialog(&parent).expect("dialog is open");
+            assert_eq!(dialog.title(), "Uninstalling");
+
+            let context = glib::MainContext::default();
+            while refreshes.get() == 0 {
+                context.iteration(true);
+            }
+            assert_eq!(dialog.title(), "Uninstall Failed");
+            assert_eq!(refreshes.get(), 1);
         });
     }
 

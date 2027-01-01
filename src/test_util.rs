@@ -17,6 +17,7 @@ type GtkTestJob = (
 /// permanently binds its main thread to whichever OS thread initialized it first.
 /// Running all GTK/Adwaita widget tests on this single persistent thread ensures
 /// every UI test actually executes and is safe under parallel `cargo test`.
+/// It refuses the real desktop, where tests would open windows and overwrite the clipboard.
 pub fn run_gtk_test<F>(f: F)
 where
     F: FnOnce() + Send + 'static,
@@ -24,6 +25,10 @@ where
     static GTK_RUNNER: OnceLock<mpsc::Sender<GtkTestJob>> = OnceLock::new();
 
     let runner_tx = GTK_RUNNER.get_or_init(|| {
+        assert!(
+            std::env::var_os("BUBBLEGUM_HEADLESS_TEST").is_some(),
+            "GTK tests need a private display: run `make test` or `./scripts/headless.sh cargo test`"
+        );
         let (tx, rx) = mpsc::channel::<GtkTestJob>();
         let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
 

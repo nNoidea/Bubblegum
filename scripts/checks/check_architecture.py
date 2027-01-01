@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import re
 
-from common import RepoContext, strip_rust_comments, strip_rust_comments_and_strings
+from common import (
+    RepoContext,
+    rust_production_code,
+    rust_test_spans,
+    strip_rust_comments,
+    strip_rust_comments_and_strings,
+)
 
 # Modules that must remain 100% GTK/GDK/Libadwaita free (pure core).
 PURE_CORE_FILES = {
@@ -24,14 +30,15 @@ GTK_IMPORT_RE = re.compile(
 TOKIO_RUNTIME_RE = re.compile(
     r"\btokio::runtime::(?:Builder::new_(?:current_thread|multi_thread)|Runtime::new)\s*\("
 )
-DIRECT_COMMAND_RE = re.compile(r"\b(?:std::process::)?Command::new\s*\(")
+DIRECT_COMMAND_RE = re.compile(r"\b(?:(?:std|tokio)::process::)?Command::new\s*\(")
+# print!/eprintln! panic when the stream is closed; only the CLI entry points may use them.
+RAW_PRINT_RE = re.compile(r"\be?print(?:ln)?!\s*[(\[{]")
+PRINT_ALLOWED_FILES = {"src/main.rs", "src/cli.rs"}
+# Ends a line stream at its first bad line, hiding the rest.
+TRUNCATING_LINES_RE = re.compile(r"\bmap_while\s*\(\s*(?:std::result::)?Result::ok\b")
+# Tests guarded by this pass without running; they belong in crate::test_util::run_gtk_test.
+SILENT_GTK_SKIP_RE = re.compile(r"\bis_initialized(?:_main_thread)?\s*\(")
 IGNORE_TEST_RE = re.compile(r"#\[ignore(?:\s*\([^\)]*\))?\]")
-
-
-def _prod_section(source: str) -> str:
-    """Return the portion of a Rust file before `#[cfg(test)]`."""
-    marker = re.search(r"#\[cfg\(test\)\]", source)
-    return source[:marker.start()] if marker else source
 
 
 def run(ctx: RepoContext) -> list[str]:
@@ -63,7 +70,20 @@ def run(ctx: RepoContext) -> list[str]:
 
         code = strip_rust_comments(raw)
         code_no_strings = strip_rust_comments_and_strings(raw)
-        prod_code = strip_rust_comments_and_strings(_prod_section(raw))
+        prod_code = rust_production_code(raw)
+
+        if rel not in PRINT_ALLOWED_FILES and RAW_PRINT_RE.search(prod_code):
+            violations.append(f"[architecture] {rel}: print!/eprintln! is forbidden outside the CLI entry points")
+
+        if TRUNCATING_LINES_RE.search(prod_code):
+            violations.append(
+                f"[architecture] {rel}: map_while(Result::ok) drops everything after the first bad line"
+            )
+
+        if rel != "src/test_util.rs" and any(
+            SILENT_GTK_SKIP_RE.search(code_no_strings[start:end]) for start, end in rust_test_spans(raw)
+        ):
+            violations.append(f"[testing] {rel}: tests must use run_gtk_test, not skip when GTK is uninitialized")
 
         # Single Tokio runtime creation point (main.rs only in production)
         if rel != "src/main.rs" and TOKIO_RUNTIME_RE.search(prod_code):
@@ -71,12 +91,9 @@ def run(ctx: RepoContext) -> list[str]:
                 f"[architecture] {rel}: ad-hoc Tokio runtime creation is forbidden outside src/main.rs"
             )
 
-        # Backends must use CommandRunner instead of spawning std::process::Command directly
-        if rel.startswith("src/backends/") and rel != "src/backends/runner.rs":
-            if DIRECT_COMMAND_RE.search(prod_code):
-                violations.append(
-                    f"[architecture] {rel}: direct Command::new() is forbidden in backends; use CommandRunner"
-                )
+        # External commands go through CommandRunner so they stay mockable
+        if rel != "src/backends/runner.rs" and DIRECT_COMMAND_RE.search(prod_code):
+            violations.append(f"[architecture] {rel}: direct Command::new() is forbidden; use CommandRunner")
 
         # Pure core GTK-free boundary
         if rel in PURE_CORE_FILES and GTK_IMPORT_RE.search(code_no_strings):
