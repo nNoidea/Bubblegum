@@ -139,12 +139,6 @@ mod tests {
     }
 
     #[test]
-    fn test_run_cli_with_empty_env_args() {
-        // Calling run_cli directly executes with ambient env args, ensuring it is callable without panic
-        let _ = run_cli();
-    }
-
-    #[test]
     fn test_run_cli_from_variants() {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();

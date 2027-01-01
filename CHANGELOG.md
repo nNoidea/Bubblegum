@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.10
+
+### Maintenance
+- Fixed DNF uninstall previews hiding dependent packages whose names start with `Package` (such as `PackageKit-*`).
+- Reused a single text mark while streaming uninstall logs instead of accumulating a mark per line.
+- Disabled the refresh button while the startup refresh is running, decoupled application state from UI icon lookup, and reorganized the UI into submodules.
+
 ## 0.1.9
 
 ### Maintenance

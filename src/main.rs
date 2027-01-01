@@ -42,7 +42,7 @@ fn main() -> glib::ExitCode {
         .application_id("com.github.Bubblegum")
         .build();
 
-    let state = AppState::new();
+    let state = AppState::new().with_icon_resolver(ui::resolve_icon_name);
 
     app.connect_startup(|_| {
         let provider = gtk::CssProvider::new();
@@ -86,17 +86,6 @@ fn main() -> glib::ExitCode {
             .copy-btn:hover {
                 background-color: alpha(currentColor, 0.15);
             }
-            .status-badge {
-                padding: 2px 8px;
-                border-radius: 9999px;
-                font-size: 11px;
-                font-weight: bold;
-            }
-            .status-loaded { background-color: alpha(@success_color, 0.2); color: @success_color; }
-            .status-unavailable { background-color: alpha(@warning_color, 0.2); color: @warning_color; }
-            .status-failed { background-color: alpha(@error_color, 0.2); color: @error_color; }
-            .status-loading { background-color: alpha(@accent_color, 0.2); color: @accent_color; }
-            .status-idle { opacity: 0.6; }
             .log-terminal {
                 background-color: #1a1a24;
                 border: 1px solid @borders;

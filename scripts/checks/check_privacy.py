@@ -27,7 +27,7 @@ ALLOWED_ABS_HOME_PATHS: dict[str, tuple[str, ...]] = {
 # Explicit (file, host-root prefix) allowlist for legitimate Linux runtime / CI paths.
 ALLOWED_HOST_PATHS: dict[str, tuple[str, ...]] = {
     ".github/workflows/dependency-check.yml": ("/tmp/dep-report.md",),
-    "src/ui.rs": ("/var/lib/flatpak/",),
+    "src/ui/mod.rs": ("/var/lib/flatpak/",),
 }
 
 # Explicit allowlist for files containing synthetic path-traversal rejection unit tests.

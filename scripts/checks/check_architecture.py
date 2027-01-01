@@ -39,6 +39,7 @@ TRUNCATING_LINES_RE = re.compile(r"\bmap_while\s*\(\s*(?:std::result::)?Result::
 # Tests guarded by this pass without running; they belong in crate::test_util::run_gtk_test.
 SILENT_GTK_SKIP_RE = re.compile(r"\bis_initialized(?:_main_thread)?\s*\(")
 IGNORE_TEST_RE = re.compile(r"#\[ignore(?:\s*\([^\)]*\))?\]")
+UI_REF_RE = re.compile(r"\bcrate::ui\b")
 
 
 def run(ctx: RepoContext) -> list[str]:
@@ -99,6 +100,12 @@ def run(ctx: RepoContext) -> list[str]:
         if rel in PURE_CORE_FILES and GTK_IMPORT_RE.search(code_no_strings):
             violations.append(
                 f"[architecture] {rel}: pure core module must not depend on GTK/GDK/Libadwaita"
+            )
+
+        # State layer must not reach upward into UI widgets/helpers
+        if rel == "src/app_state.rs" and UI_REF_RE.search(prod_code):
+            violations.append(
+                f"[architecture] {rel}: app_state must not depend on crate::ui (inject UI callbacks instead)"
             )
 
         # No #[ignore] tests

@@ -101,20 +101,20 @@ fn build_desktop_icon_map(apps_dir: &Path) -> HashMap<String, String> {
     map
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_dnf_package(
+struct DnfPackageRow<'a> {
     id: String,
     pkg_name: String,
     version: String,
     arch: Option<String>,
-    source_raw: &str,
-    summary_raw: &str,
+    source_raw: &'a str,
+    summary_raw: &'a str,
     size_bytes: Option<u64>,
     install_time: Option<i64>,
-    reason: &str,
-    icon_map: &HashMap<String, String>,
-) -> Package {
-    let pkg_lower = pkg_name.to_lowercase();
+    reason: &'a str,
+}
+
+fn build_dnf_package(row: DnfPackageRow<'_>, icon_map: &HashMap<String, String>) -> Package {
+    let pkg_lower = row.pkg_name.to_lowercase();
     let matched = icon_map.get(&pkg_lower).or_else(|| {
         icon_map
             .iter()
@@ -124,42 +124,43 @@ fn build_dnf_package(
     });
     let (icon_name, is_gui) = match matched {
         Some(icon) if !icon.is_empty() => (icon.clone(), true),
-        Some(_) => (pkg_name.clone(), true),
-        None => (pkg_name.clone(), false),
+        Some(_) => (row.pkg_name.clone(), true),
+        None => (row.pkg_name.clone(), false),
     };
 
-    let summary = if summary_raw.is_empty() {
+    let summary = if row.summary_raw.is_empty() {
         None
     } else {
-        Some(summary_raw.to_string())
+        Some(row.summary_raw.to_string())
     };
 
-    let size_str = size_bytes.map(|b| {
+    let size_str = row.size_bytes.map(|b| {
         let mb = b as f64 / 1_048_576.0;
         format!("{mb:.1} MB")
     });
 
-    let date_str =
-        install_time.and_then(|t| chrono::DateTime::from_timestamp(t, 0).map(|dt| dt.format("%b %e, %Y").to_string()));
+    let date_str = row
+        .install_time
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0).map(|dt| dt.format("%b %e, %Y").to_string()));
 
-    let is_dependency = !is_gui && reason.to_lowercase().contains("depend");
+    let is_dependency = !is_gui && row.reason.to_lowercase().contains("depend");
 
     Package {
-        id,
-        name: pkg_name,
+        id: row.id,
+        name: row.pkg_name,
         manager: PackageManager::Dnf,
-        version,
-        source: if source_raw.is_empty() {
+        version: row.version,
+        source: if row.source_raw.is_empty() {
             None
         } else {
-            Some(source_raw.to_string())
+            Some(row.source_raw.to_string())
         },
         icon: Some(icon_name),
         description: summary,
         size: size_str,
         install_date: date_str,
         is_dependency,
-        arch,
+        arch: row.arch,
         branch: None,
         scope: None,
     }
@@ -186,15 +187,17 @@ pub fn parse_dnf_repoquery_output(stdout: &str, icon_map: &HashMap<String, Strin
                 Some(arch_raw.to_string())
             };
             packages.push(build_dnf_package(
-                nevra,
-                pkg_name,
-                version,
-                arch,
-                parts[4].trim_start_matches('@').trim(),
-                parts[5].trim(),
-                parts[6].parse::<u64>().ok(),
-                parts[7].parse::<i64>().ok(),
-                parts[8],
+                DnfPackageRow {
+                    id: nevra,
+                    pkg_name,
+                    version,
+                    arch,
+                    source_raw: parts[4].trim_start_matches('@').trim(),
+                    summary_raw: parts[5].trim(),
+                    size_bytes: parts[6].parse::<u64>().ok(),
+                    install_time: parts[7].parse::<i64>().ok(),
+                    reason: parts[8],
+                },
                 icon_map,
             ));
         } else if parts.len() >= 7 {
@@ -202,15 +205,17 @@ pub fn parse_dnf_repoquery_output(stdout: &str, icon_map: &HashMap<String, Strin
             let pkg_name = parts[0].to_string();
             let version = parts[1].to_string();
             packages.push(build_dnf_package(
-                pkg_name.clone(),
-                pkg_name,
-                version,
-                None,
-                parts[2].trim_start_matches('@').trim(),
-                parts[3].trim(),
-                parts[4].parse::<u64>().ok(),
-                parts[5].parse::<i64>().ok(),
-                parts[6],
+                DnfPackageRow {
+                    id: pkg_name.clone(),
+                    pkg_name,
+                    version,
+                    arch: None,
+                    source_raw: parts[2].trim_start_matches('@').trim(),
+                    summary_raw: parts[3].trim(),
+                    size_bytes: parts[4].parse::<u64>().ok(),
+                    install_time: parts[5].parse::<i64>().ok(),
+                    reason: parts[6],
+                },
                 icon_map,
             ));
         }
@@ -300,16 +305,11 @@ pub fn parse_dnf_remove_simulation(stdout: &str, target_pkg: &str) -> Vec<String
             continue;
         }
 
-        if in_removing_section {
-            if trimmed.starts_with("Package") {
-                continue;
-            }
-            if let Some(pkg_name) = trimmed.split_whitespace().next() {
-                // First column is the bare package name; only an exact match is the target itself
-                // (a prefix match would hide e.g. `python3` when removing `python3-foo`).
-                if pkg_name != target_pkg {
-                    packages.push(pkg_name.to_string());
-                }
+        if in_removing_section && let Some(pkg_name) = trimmed.split_whitespace().next() {
+            // Skip table header ("Package Arch ...") by exact token so names like `PackageKit-*`
+            // are preserved, and match `target_pkg` exactly so prefix-named packages aren't hidden.
+            if pkg_name != "Package" && pkg_name != target_pkg {
+                packages.push(pkg_name.to_string());
             }
         }
     }
@@ -787,6 +787,23 @@ Transaction Summary:
 "#;
         let pkgs = parse_dnf_remove_simulation(sample, "python3-foo");
         assert_eq!(pkgs, vec!["python3".to_string()]);
+    }
+
+    #[test]
+    fn test_parse_dnf_remove_simulation_keeps_package_prefix_names() {
+        let sample = r#"
+Package                      Arch   Version        Repository      Size
+Removing:
+ PackageKit-glib             x86_64 0:1.4.1-2.fc45 <unknown>  537.3 KiB
+Removing dependent packages:
+ Package                     Arch   Version        Repository      Size
+ PackageKit-gstreamer-plugin x86_64 0:1.4.1-2.fc45 <unknown>   23.6 KiB
+
+Transaction Summary:
+ Removing:           2 packages
+"#;
+        let pkgs = parse_dnf_remove_simulation(sample, "PackageKit-glib");
+        assert_eq!(pkgs, vec!["PackageKit-gstreamer-plugin".to_string()]);
     }
 
     #[test]

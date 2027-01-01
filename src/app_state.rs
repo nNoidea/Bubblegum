@@ -23,8 +23,6 @@ impl Drop for AtomicFlagGuard {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendStatus {
-    Idle,
-    Loading,
     Loaded { package_count: usize, repo_count: usize },
     Unavailable { reason: String },
     Failed { error: String },
@@ -91,16 +89,18 @@ pub fn sort_packages(packages: &mut [Package]) {
     });
 }
 
+type IconResolver = Arc<dyn Fn(Option<&str>) -> Option<String> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub packages: gio::ListStore,
     pub repositories: gio::ListStore,
-    pub backend_statuses: Arc<Mutex<HashMap<PackageManager, BackendStatus>>>,
     pub is_refreshing: Arc<AtomicBool>,
     pub is_operating: Arc<AtomicBool>,
     refresh_again: Arc<AtomicBool>,
     refresh_generation: Arc<AtomicU64>,
     backends: Vec<Arc<dyn Backend>>,
+    icon_resolver: IconResolver,
     cached_snapshot: Arc<Mutex<Option<crate::cache::AppCache>>>,
     custom_cache_path: Arc<Mutex<Option<std::path::PathBuf>>>,
 }
@@ -117,23 +117,26 @@ impl AppState {
     }
 
     pub fn with_backends(backends: Vec<Arc<dyn Backend>>) -> Self {
-        let mut initial_statuses = HashMap::new();
-        for b in &backends {
-            initial_statuses.insert(b.manager(), BackendStatus::Idle);
-        }
-
         Self {
             packages: gio::ListStore::new::<glib::BoxedAnyObject>(),
             repositories: gio::ListStore::new::<glib::BoxedAnyObject>(),
-            backend_statuses: Arc::new(Mutex::new(initial_statuses)),
             is_refreshing: Arc::new(AtomicBool::new(false)),
             is_operating: Arc::new(AtomicBool::new(false)),
             refresh_again: Arc::new(AtomicBool::new(false)),
             refresh_generation: Arc::new(AtomicU64::new(0)),
             backends,
+            icon_resolver: Arc::new(|icon| icon.map(str::to_string)),
             cached_snapshot: Arc::new(Mutex::new(None)),
             custom_cache_path: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_icon_resolver<F>(mut self, resolver: F) -> Self
+    where
+        F: Fn(Option<&str>) -> Option<String> + Send + Sync + 'static,
+    {
+        self.icon_resolver = Arc::new(resolver);
+        self
     }
 
     #[cfg(test)]
@@ -155,29 +158,6 @@ impl AppState {
                 .map(glib::BoxedAnyObject::new)
                 .collect();
             self.repositories.splice(0, self.repositories.n_items(), &glib_repos);
-
-            let mut counts: HashMap<PackageManager, (usize, usize)> = HashMap::new();
-            for pkg in &cache.packages {
-                counts.entry(pkg.manager.clone()).or_insert((0, 0)).0 += 1;
-            }
-            for repo in &cache.repositories {
-                counts.entry(repo.manager.clone()).or_insert((0, 0)).1 += 1;
-            }
-
-            {
-                let mut statuses = lock_mutex(&self.backend_statuses);
-                for b in &self.backends {
-                    let mgr = b.manager();
-                    let (p_cnt, r_cnt) = counts.get(&mgr).copied().unwrap_or((0, 0));
-                    statuses.insert(
-                        mgr,
-                        BackendStatus::Loaded {
-                            package_count: p_cnt,
-                            repo_count: r_cnt,
-                        },
-                    );
-                }
-            }
 
             *lock_mutex(&self.cached_snapshot) = Some(cache);
             true
@@ -234,29 +214,6 @@ impl AppState {
             .collect();
         self.repositories.splice(0, self.repositories.n_items(), &glib_repos);
 
-        let mut counts: HashMap<PackageManager, (usize, usize)> = HashMap::new();
-        for pkg in &cache.packages {
-            counts.entry(pkg.manager.clone()).or_insert((0, 0)).0 += 1;
-        }
-        for repo in &cache.repositories {
-            counts.entry(repo.manager.clone()).or_insert((0, 0)).1 += 1;
-        }
-
-        {
-            let mut statuses = lock_mutex(&self.backend_statuses);
-            for b in &self.backends {
-                let mgr = b.manager();
-                let (p_cnt, r_cnt) = counts.get(&mgr).copied().unwrap_or((0, 0));
-                statuses.insert(
-                    mgr,
-                    BackendStatus::Loaded {
-                        package_count: p_cnt,
-                        repo_count: r_cnt,
-                    },
-                );
-            }
-        }
-
         let total = cache.packages.len();
         if total == 0 {
             if !self.is_cache_stream_stale(start_gen) {
@@ -303,11 +260,6 @@ impl AppState {
 
     pub fn is_operating(&self) -> bool {
         self.is_operating.load(Ordering::SeqCst)
-    }
-
-    #[cfg(test)]
-    pub fn get_statuses(&self) -> HashMap<PackageManager, BackendStatus> {
-        lock_mutex(&self.backend_statuses).clone()
     }
 
     /// Ask the running refresh to start over when it finishes, because what it already read may be
@@ -358,14 +310,6 @@ impl AppState {
     }
 
     async fn fetch_once(&self) -> RefreshSummary {
-        // Mark backends as loading
-        {
-            let mut statuses = lock_mutex(&self.backend_statuses);
-            for b in &self.backends {
-                statuses.insert(b.manager(), BackendStatus::Loading);
-            }
-        }
-
         let mut tasks = Vec::new();
         for backend in &self.backends {
             let b = Arc::clone(backend);
@@ -392,7 +336,7 @@ impl AppState {
                         repo_count: repositories.len(),
                     };
                     for p in &mut packages {
-                        p.icon = crate::ui::resolve_icon_name(p.icon.as_deref());
+                        p.icon = (self.icon_resolver)(p.icon.as_deref());
                     }
                     all_pkgs.append(&mut packages);
                     all_repos.append(&mut repositories);
@@ -417,11 +361,6 @@ impl AppState {
 
         let total_pkgs = all_pkgs.len();
         let total_repos = all_repos.len();
-
-        {
-            let mut statuses = lock_mutex(&self.backend_statuses);
-            (*statuses).clone_from(&new_statuses);
-        }
 
         let is_identical = {
             let snap = lock_mutex(&self.cached_snapshot);
@@ -715,20 +654,19 @@ mod tests {
             assert_eq!(summary.total_packages, 1);
             assert!(!cache_file.exists());
 
-            let statuses = state.get_statuses();
             assert_eq!(
-                statuses.get(&PackageManager::Flatpak),
+                summary.statuses.get(&PackageManager::Flatpak),
                 Some(&BackendStatus::Loaded {
                     package_count: 1,
                     repo_count: 0
                 })
             );
             assert!(matches!(
-                statuses.get(&PackageManager::Dnf),
+                summary.statuses.get(&PackageManager::Dnf),
                 Some(BackendStatus::Failed { .. })
             ));
             assert!(matches!(
-                statuses.get(&PackageManager::Cargo),
+                summary.statuses.get(&PackageManager::Cargo),
                 Some(BackendStatus::Unavailable { .. })
             ));
         });
@@ -1012,15 +950,28 @@ mod tests {
         assert!(state.load_from_cache_path(&cache_path));
         assert_eq!(state.packages.n_items(), 1);
         assert_eq!(state.repositories.n_items(), 1);
+    }
 
-        let statuses = state.get_statuses();
-        assert_eq!(
-            statuses.get(&PackageManager::Dnf),
-            Some(&BackendStatus::Loaded {
-                package_count: 1,
-                repo_count: 1,
-            })
-        );
+    #[tokio::test]
+    async fn test_app_state_icon_resolver_is_applied_without_gtk() {
+        let temp_dir = TestTempDir::new("icon_resolver");
+        let pkg = make_test_package("firefox", false, Some("firefox"));
+        let backend = Arc::new(MockBackend::new(
+            PackageManager::Dnf,
+            Ok(BackendData {
+                packages: vec![pkg],
+                repositories: vec![],
+            }),
+        ));
+
+        let state = AppState::with_backends(vec![backend])
+            .with_icon_resolver(|icon| icon.map(|name| format!("{name}-resolved")));
+        state.set_custom_cache_path(Some(temp_dir.join("cache.json")));
+
+        state.fetch_all().await.expect("summary");
+        let listed = state.listed_packages(&PackageManager::Dnf);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].icon.as_deref(), Some("firefox-resolved"));
     }
 
     #[test]

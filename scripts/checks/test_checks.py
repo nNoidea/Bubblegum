@@ -235,6 +235,18 @@ class ArchitectureCheckTest(unittest.TestCase):
         finally:
             tmp.cleanup()
 
+    def test_forbids_app_state_reaching_into_ui(self) -> None:
+        tmp, ctx = make_temp_repo({
+            "ARCHITECTURE.md": "app_state.rs\n",
+            "src/app_state.rs": "fn f() { let _ = crate::ui::resolve_icon_name(None); }\n",
+        })
+        try:
+            violations = check_architecture.run(ctx)
+            self.assertEqual(1, len(violations), violations)
+            self.assertIn("app_state must not depend on crate::ui", violations[0])
+        finally:
+            tmp.cleanup()
+
 
 class RepoIntegrityCheckTest(unittest.TestCase):
     def test_catches_missing_lints_workflows_and_hooks(self) -> None:
