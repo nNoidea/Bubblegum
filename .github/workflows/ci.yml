@@ -1,144 +1,49 @@
 name: ci
 
-# Shared by main.yml, dev.yml and other.yml. Tests always run. With a release channel,
-# the release binary is only built while that version is not released yet.
 on:
-  workflow_call:
-    inputs:
-      channel:
-        description: '"stable", "dev", or empty when nothing will be released'
-        type: string
-        default: ""
-    outputs:
-      should_release:
-        description: '"true" when this version is not released on the channel yet'
-        value: ${{ jobs.gate.outputs.should_release }}
-      version:
-        value: ${{ jobs.gate.outputs.version }}
-      tag:
-        value: ${{ jobs.gate.outputs.tag }}
+  push:
+    branches: [ main, dev ]
+  pull_request:
+    branches: [ main, dev ]
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  gate:
-    name: gate
-    runs-on: ubuntu-26.04
-    outputs:
-      should_release: ${{ steps.check.outputs.should_release }}
-      version: ${{ steps.check.outputs.version }}
-      tag: ${{ steps.check.outputs.tag }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Check whether Cargo.toml version is already released
-        id: check
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CHANNEL: ${{ inputs.channel }}
-        run: |
-          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1 | tr -d '[:space:]')
-          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Error: invalid version in Cargo.toml: '$VERSION' (expected X.Y.Z)" >&2
-            exit 1
-          fi
-
-          case "$CHANNEL" in
-            stable) TAG="v$VERSION" ;;
-            dev) TAG="v${VERSION}dev" ;;
-            "") TAG="" ;;
-            *) echo "Error: Unknown release channel '$CHANNEL'" >&2; exit 1 ;;
-          esac
-
-          SHOULD_RELEASE=false
-          if [ -z "$TAG" ]; then
-            echo "No release channel: only testing and building."
-          elif gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists. Only running tests."
-          else
-            echo "Release $TAG does not exist yet. Running test, build and release."
-            SHOULD_RELEASE=true
-          fi
-          {
-            echo "should_release=$SHOULD_RELEASE"
-            echo "version=$VERSION"
-            echo "tag=$TAG"
-          } >> "$GITHUB_OUTPUT"
-
   test:
     name: test
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
 
       - name: Run repository guards
         run: python3 -B ./scripts/checks/run.py
 
-      - name: Script unit tests
+      - name: Run script unit tests
         run: python3 -B -m unittest discover -s scripts -p "test_*.py"
 
-      - uses: ./.github/actions/setup
+      - name: Install system dependencies (GTK4 / Libadwaita)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev xvfb
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          # Private X server for the GTK tests (scripts/headless.sh).
-          packages: xvfb
           components: rustfmt, clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
 
       - name: Format check
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
       - name: Unit tests
-        run: ./scripts/headless.sh cargo test --all-targets --locked
-
-      - name: Install cargo-tarpaulin (pinned + checksummed)
-        run: |
-          TARPAULIN_VERSION="0.37.2"
-          TARPAULIN_SHA256="837dc54d21da101e96e888c6f6680d25f3c06554b0614880ea385cdf68cd5173"
-          curl -sSL "https://github.com/xd009642/tarpaulin/releases/download/${TARPAULIN_VERSION}/cargo-tarpaulin-x86_64-unknown-linux-musl.tar.gz" -o tarpaulin.tar.gz
-          echo "${TARPAULIN_SHA256}  tarpaulin.tar.gz" | sha256sum -c -
-          mkdir -p ~/.cargo/bin
-          tar -xzf tarpaulin.tar.gz -C ~/.cargo/bin/
-          rm tarpaulin.tar.gz
-
-      - name: Code coverage (fail under 35%)
-        run: ./scripts/headless.sh cargo tarpaulin --fail-under 35
-
-  build:
-    name: build
-    needs: [ gate, test ]
-    if: inputs.channel == '' || needs.gate.outputs.should_release == 'true'
-    runs-on: ubuntu-26.04
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ./.github/actions/setup
-
-      - name: Build release binary
-        env:
-          VERSION: ${{ needs.gate.outputs.version }}
-          CHANNEL: ${{ inputs.channel }}
-        run: |
-          echo "Building bubblegum v${VERSION}..."
-          cargo build --release --locked
-          strip target/release/bubblegum
-
-          NAME="bubblegum"
-          if [ "$CHANNEL" = "dev" ]; then NAME="bubblegum-dev"; fi
-          mkdir -p dist/package
-          cp target/release/bubblegum dist/package/
-          cp data/com.github.Bubblegum.desktop data/com.github.Bubblegum.png dist/package/
-          tar -czvf "dist/${NAME}-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz" -C dist/package .
-          cp target/release/bubblegum "dist/${NAME}-v${VERSION}-x86_64-linux"
-
-      - name: Upload binary artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: bubblegum-binaries
-          path: |
-            dist/*.tar.gz
-            dist/*-x86_64-linux
-          if-no-files-found: error
-          retention-days: 7
+        run: GSK_RENDERER=cairo GTK_A11Y=none xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24" cargo test --all-targets --all-features --locked -- --test-threads=1

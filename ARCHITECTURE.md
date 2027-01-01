@@ -1,36 +1,36 @@
 # Bubblegum Architecture & Engineering Guide
 
-This document defines the architectural invariants and module boundaries for Bubblegum, a GTK4 + Libadwaita GUI that lists and uninstalls packages from DNF, Flatpak and Cargo. Changes must follow these conventions rather than introduce parallel patterns. The invariants marked *(enforced)* are checked by [scripts/checks/check_architecture.py](scripts/checks/check_architecture.py) and the Cargo/Clippy lints in [Cargo.toml](Cargo.toml) inside `make test`.
+This document defines the architectural invariants, module boundaries, and development playbooks for `Bubblegum`. Future changes must follow these conventions rather than introducing parallel patterns.
 
 ---
 
 ## 1. Core Invariants
 
-1. **Threading**
-   - **GTK main thread** owns every widget, `gio::ListStore` and `RefCell` UI state. It never reads the disk *(enforced: no `std::fs`/`File::open`/`Pixbuf::from_file` in `ui.rs`)* and never blocks on external commands.
-   - **One Tokio runtime**, created once in `main.rs` *(enforced)*. Backend work (running `dnf`, `flatpak`, `cargo`) runs off the GTK thread and results are streamed back into the list stores.
+1. **GTK4 Main Thread vs. Blocking Backend Execution**
+   - **GTK4 Main Thread (`glib::MainContext`):** Owns all GTK4/Libadwaita widgets, `gio::ListStore` models, `CssProvider` instances, and UI signal handlers. Never run subprocesses or blocking disk I/O directly on the GTK main thread.
+   - **Tokio Blocking Pool (`tokio::task::spawn_blocking`):** Runs all backend queries (`dnf`, `flatpak`, `cargo`, `pkexec`), streaming uninstall commands, and disk cache reads/writes off the UI thread.
 
-2. **Pure core, thin GTK shell**
-   - `models.rs`, `cache.rs` and everything in `backends/` are GTK/GDK/Libadwaita free *(enforced)*, so parsers and backend logic are unit-testable without a display.
-   - `ui.rs` renders state; it does not own parsing or I/O.
+2. **Pure Core, Thin GTK Shell**
+   - Domain models (`src/models.rs`), disk cache serialization/path resolution (`src/cache.rs`), and all package manager backends (`src/backends/`) must remain 100% GTK/GDK/Libadwaita free so they are deterministic and unit-testable without a display.
+   - `src/app_state.rs` bridges backend execution and `gio::ListStore` models with atomic generation/busy guards.
+   - `src/ui.rs` renders snapshots from `AppState` and delegates package operations back to `AppState`.
 
-3. **All external commands go through `CommandRunner`**
-   - `std::process::Command` / `tokio::process::Command` appear only in `backends/runner.rs` *(enforced)*. Backends take an `Arc<dyn CommandRunner>`, so tests inject `MockCommandRunner` and never run real package managers.
+3. **Race-Free State & RAII Busy Guards**
+   - `AppState` uses RAII guards for `is_refreshing` and `is_operating` so busy flags always clear on completion, error, cancellation, or panic.
+   - Startup disk cache streaming checks a monotonic refresh generation counter before every splice and state write so a live refresh is never overwritten by stale cache chunks.
+   - Missing optional package managers (`BackendError::Unavailable`) are represented explicitly as `BackendStatus::Unavailable` and are not treated as refresh failures.
 
-4. **Single source of truth**
-   - `AppState` holds the package/repository stores and per-backend status. The disk cache (`cache.rs`) is a startup snapshot only; a live fetch always replaces it.
-   - The version in `Cargo.toml` is the only version; `CHANGELOG.md` has a matching `## X.Y.Z` section for each release.
+4. **Locale-Independent Subprocess Parsing & Atomic Cache I/O**
+   - `SystemCommandRunner` sets `LC_ALL=C.UTF-8` on child commands so DNF/Flatpak/Cargo stdout parsing never breaks under non-English user locales.
+   - `cache.rs` follows the XDG Base Directory specification (ignoring blank or relative `XDG_CACHE_HOME`) and writes cache updates atomically via temp-file + rename.
 
-5. **Consistent hygiene**
-   - Zero `unsafe` (`unsafe_code = "forbid"`), zero `.unwrap()` / `panic!()` in production code (`unwrap_used = "deny"`, `panic = "deny"`), zero Clippy warnings. Tests may unwrap (see [clippy.toml](clippy.toml)).
-   - `print!`/`eprintln!` only in `main.rs` and `cli.rs` *(enforced)*; elsewhere log with `glib::g_message!` / `g_warning!`.
-   - Lock poisoning is recovered with `.lock().unwrap_or_else(PoisonError::into_inner)`.
+5. **Strict Rust & Clippy Hygiene**
+   - Zero `unsafe` code (`unsafe_code = "forbid"`), zero `.unwrap()` / `panic!()` in production code (`unwrap_used = "deny"`, `panic = "deny"`), and zero Clippy warnings (`-D warnings`).
+   - All `Mutex` locks in production recover gracefully from poisoning rather than panicking.
 
-6. **Hermetic tests**
-   - Tests never probe live host directories (`/var/lib/flatpak`, `/usr/share/applications`, `/usr/share/icons`, `~/.cargo`, …) *(enforced by `check_privacy.py`)* and never run real package managers. Use `MockCommandRunner` and temp directories.
-   - Under `cfg(test)`, `cache::default_cache_dir()` points at a per-thread temp directory, so tests can never overwrite the user's real cache.
-   - `#[ignore]` tests are forbidden *(enforced)*.
-   - GTK tests run for real through `crate::test_util::run_gtk_test` on a private headless display started by `scripts/headless.sh` (Xvfb in CI, `gtk4-broadwayd` locally), never on the desktop session. Branching on `gtk::is_initialized*()` in tests is forbidden *(enforced)*, and GTK critical warnings fail the run (`G_DEBUG=fatal-criticals`).
+6. **100% Hermetic, Fast, Behavioral Tests**
+   - Tests must never probe or mutate live host caches (`~/.cache/bubblegum`), live system repo directories, or live system application/Flatpak icon directories.
+   - Use `crate::test_util::TestTempDir` for filesystem tests, `MockCommandRunner` for backend tests, and `crate::test_util::run_gtk_test` for GTK4/Libadwaita widget tests.
 
 ---
 
@@ -38,31 +38,32 @@ This document defines the architectural invariants and module boundaries for Bub
 
 ```text
 src/
-├── main.rs          # Entry point: CLI dispatch, Tokio runtime, adw::Application, global CSS
-├── cli.rs           # --help / --version handling (the only other place allowed to print)
-├── app_state.rs     # AppState: list stores, backend statuses, fetch/uninstall orchestration, cache streaming
-├── cache.rs         # JSON disk cache at $XDG_CACHE_HOME/bubblegum/cache.json
-├── models.rs        # Package, Repository, PackageManager data types
-├── ui.rs            # GTK4/Libadwaita window, package grid, detail panel, repositories page, uninstall dialogs
-├── test_util.rs     # Test-only: run_gtk_test (single persistent GTK thread, headless only)
-└── backends/        # Package-manager backends behind the Backend trait
-    ├── mod.rs       # Backend trait, BackendData, BackendError, get_all_backends()
-    ├── runner.rs    # CommandRunner trait, SystemCommandRunner, MockCommandRunner (tests)
-    ├── dnf.rs       # DNF repoquery parsing, .repo files, desktop-file icon mapping, remove simulation
-    ├── flatpak.rs   # Flatpak list/remotes parsing and uninstall
-    └── cargo.rs     # cargo install --list parsing and uninstall
+├── main.rs              # CLI dispatch, Tokio runtime setup, AdwApplication & CSS startup wiring
+├── cli.rs               # Pure CLI argument parsing (--version, --help)
+├── models.rs            # Pure domain types: PackageManager, Package, Repository
+├── cache.rs             # Pure XDG cache path resolution and atomic JSON load/save
+├── app_state.rs         # Gio ListStore state, generation-guarded cache streaming, RAII refresh/uninstall orchestration
+├── ui.rs                # GTK4/Libadwaita window, package grid, detail island, repositories view, uninstall dialogs
+├── test_util.rs         # Test-only RAII TestTempDir and persistent GTK/Adwaita test thread runner
+└── backends/
+    ├── mod.rs           # Backend trait, BackendData, BackendError, default backend list
+    ├── runner.rs        # CommandRunner trait, locale-pinned SystemCommandRunner, test MockCommandRunner
+    ├── dnf.rs           # DNF repoquery/repo/desktop/removal-impact parsers and pkexec uninstall
+    ├── flatpak.rs       # Flatpak app/remote parsers and scoped uninstall
+    └── cargo.rs         # Cargo install --list parser and cargo uninstall
 ```
-
-Other top-level paths:
-
-- `data/` — desktop entry and app icon installed by `make install`.
-- `assets/` — README screenshots, icon sources.
-- `scripts/` — repository guards (`scripts/checks/`), changelog/release helpers, dependency checker, `boxtest.sh`.
-- `.github/` — CI (`ci.yml`, shared by `main.yml`, `dev.yml`, `other.yml`), releases (`release.yml`), weekly dependency check.
 
 ---
 
-## 3. Playbooks
+## 3. Standard Playbooks
 
-- **Adding a backend:** implement `Backend` in a new `backends/<name>.rs` using only the injected `CommandRunner`, add a `PackageManager` variant, register it in `get_all_backends()`, add it to `PURE_CORE_FILES` in `check_architecture.py`, and cover its parsers with tests driven by `MockCommandRunner`.
-- **Adding a new rule:** prefer a check in `scripts/checks/check_<name>.py` with a self-test in `scripts/checks/test_checks.py`; `run.py` discovers both automatically.
+### Adding a New Package Manager Backend
+1. Add the variant to `PackageManager` in `src/models.rs`.
+2. Implement `Backend` in `src/backends/<name>.rs` using `Arc<dyn CommandRunner>` (never spawn `std::process::Command` directly inside a backend).
+3. Register the backend in `get_all_backends()` in `src/backends/mod.rs` and add badge styling in `src/main.rs` and `src/ui.rs`.
+4. Add pure parser unit tests and `MockCommandRunner` backend tests in `src/backends/<name>.rs`.
+
+### Adding or Updating Tests
+- Use `crate::test_util::run_gtk_test(|| { ... })` for any test touching GTK4/Libadwaita widgets or CSS.
+- Use `crate::test_util::TestTempDir::new("tag")` for temporary files/directories.
+- Keep all repo/CI/privacy/documentation integrity checks in `scripts/checks/` and `scripts/test_*.py` rather than Rust `#[test]`s.

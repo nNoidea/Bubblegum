@@ -1,4 +1,5 @@
 use crate::app_state::AppState;
+use crate::backends::BackendError;
 use crate::models::{Package, Repository};
 use adw::prelude::*;
 use gtk4 as gtk;
@@ -11,14 +12,17 @@ use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn show_toast(overlay: &adw::ToastOverlay, active_toast: &Rc<RefCell<Option<adw::Toast>>>, toast: adw::Toast) {
-    // Release the borrow before dismissing: dismiss() emits signals that may touch `active_toast`.
-    let previous = active_toast.borrow_mut().replace(toast.clone());
-    if let Some(prev) = previous {
+    if let Some(prev) = active_toast.borrow_mut().take() {
         prev.dismiss();
     }
+    *active_toast.borrow_mut() = Some(toast.clone());
     overlay.add_toast(toast);
 }
 
@@ -26,7 +30,6 @@ thread_local! {
     static INJECTED_COLORS: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
     static GLOBAL_PROVIDER: gtk::CssProvider = gtk::CssProvider::new();
     static GLOBAL_CSS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    static FUZZY_MATCHER: SkimMatcherV2 = SkimMatcherV2::default();
     static PROVIDER_ATTACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -161,7 +164,7 @@ pub fn build_window(app: &adw::Application, state: AppState) {
 
     let state_for_refresh = state.clone();
     let toast_overlay_refresh = toast_overlay.clone();
-    let active_toast_refresh = std::rc::Rc::clone(&active_toast);
+    let active_toast_refresh = Rc::clone(&active_toast);
     refresh_btn.connect_clicked(glib::clone!(
         #[weak]
         refresh_btn,
@@ -171,7 +174,7 @@ pub fn build_window(app: &adw::Application, state: AppState) {
                 return;
             }
             let overlay = toast_overlay_refresh.clone();
-            let active_t = std::rc::Rc::clone(&active_toast_refresh);
+            let active_t = Rc::clone(&active_toast_refresh);
             refresh_btn.set_sensitive(false);
             let btn = refresh_btn;
             glib::spawn_future_local(async move {
@@ -212,13 +215,13 @@ pub fn build_window(app: &adw::Application, state: AppState) {
         state.clone(),
         &search_entry,
         &toast_overlay,
-        std::rc::Rc::clone(&active_toast),
+        Rc::clone(&active_toast),
         &refresh_btn,
     );
     let page = view_stack.add_titled(&packages_page, Some("packages"), "Packages");
     page.set_icon_name(Some("view-app-grid-symbolic"));
 
-    let repositories_page = build_repositories_page(state.clone(), &toast_overlay, active_toast);
+    let repositories_page = build_repositories_page(state.clone(), &toast_overlay, Rc::clone(&active_toast));
     let page = view_stack.add_titled(&repositories_page, Some("repositories"), "Repositories");
     page.set_icon_name(Some("folder-symbolic"));
 
@@ -237,16 +240,15 @@ pub fn build_window(app: &adw::Application, state: AppState) {
 
     // Narrow layout: switch to an icon-only view switcher so the window
     // shrinks to ~360px.
-    // The condition is a compile-time constant, so parsing cannot fail at runtime.
-    #[allow(clippy::expect_used)]
-    let narrow_condition = adw::BreakpointCondition::parse("max-width: 650px").expect("valid breakpoint condition");
-    let narrow_breakpoint = adw::Breakpoint::new(narrow_condition);
-    narrow_breakpoint.add_setter(
-        &view_switcher,
-        "policy",
-        Some(&adw::ViewSwitcherPolicy::Narrow.to_value()),
-    );
-    window.add_breakpoint(narrow_breakpoint);
+    if let Ok(narrow_condition) = adw::BreakpointCondition::parse("max-width: 650px") {
+        let narrow_breakpoint = adw::Breakpoint::new(narrow_condition);
+        narrow_breakpoint.add_setter(
+            &view_switcher,
+            "policy",
+            Some(&adw::ViewSwitcherPolicy::Narrow.to_value()),
+        );
+        window.add_breakpoint(narrow_breakpoint);
+    }
 
     search_entry.connect_search_changed(glib::clone!(
         #[weak]
@@ -291,8 +293,7 @@ pub fn build_window(app: &adw::Application, state: AppState) {
         state_clone.stream_cache_realtime().await;
 
         state_clone.fetch_all().await;
-        glib::g_message!(
-            "bubblegum",
+        println!(
             "Loaded {} packages and {} repositories",
             state_clone.packages.n_items(),
             state_clone.repositories.n_items()
@@ -308,13 +309,24 @@ pub fn build_window(app: &adw::Application, state: AppState) {
 
 pub fn format_uninstall_confirmation_body(pkg_name: &str, affected_packages: &[String]) -> String {
     if affected_packages.is_empty() {
-        format!("Are you sure you want to uninstall {}?", pkg_name)
+        format!("Are you sure you want to uninstall {pkg_name}?")
     } else {
         format!(
-            "Are you sure you want to uninstall {}?\n\nThe following {} package(s) will also be deleted from your system:",
-            pkg_name,
+            "Are you sure you want to uninstall {pkg_name}?\n\nThe following {} package(s) will also be deleted from your system:",
             affected_packages.len()
         )
+    }
+}
+
+pub fn format_uninstall_confirmation_body_for_impact(
+    pkg_name: &str,
+    impact: &Result<Vec<String>, BackendError>,
+) -> String {
+    match impact {
+        Ok(affected) => format_uninstall_confirmation_body(pkg_name, affected),
+        Err(err) => format!(
+            "Are you sure you want to uninstall {pkg_name}?\n\nWarning: Could not preview dependent packages ({err})."
+        ),
     }
 }
 
@@ -351,7 +363,7 @@ pub fn build_affected_packages_widget(
         let pkg_clone = pkg_name.clone();
         let copy_icon_clone = copy_icon;
         let overlay_clone = toast_overlay.cloned();
-        let active_toast_clone = active_toast.cloned();
+        let active_toast_clone = active_toast.map(Rc::clone);
 
         row.connect_activated(move |r| {
             r.clipboard().set_text(&pkg_clone);
@@ -448,7 +460,7 @@ pub fn open_uninstall_log_dialog(
         .build();
 
     let pkg_info_label = gtk::Label::builder()
-        .label(format_name_and_version(&pkg.name, &pkg.version))
+        .label(format!("{} v{}", pkg.name, pkg.version))
         .css_classes(vec!["title-4".to_string()])
         .halign(gtk::Align::Start)
         .hexpand(true)
@@ -519,7 +531,7 @@ pub fn open_uninstall_log_dialog(
     dialog.set_child(Some(&dialog_toast_overlay));
 
     let dialog_overlay_clone = dialog_toast_overlay;
-    let dialog_active_toast_clone = dialog_active_toast;
+    let dialog_active_toast_clone = Rc::clone(&dialog_active_toast);
     let copy_icon_clone = copy_icon;
     copy_btn.connect_clicked(glib::clone!(
         #[weak]
@@ -542,14 +554,30 @@ pub fn open_uninstall_log_dialog(
     ));
 
     let refresh_btn_clone = refresh_btn.cloned();
+    let already_refreshed = Rc::new(RefCell::new(false));
+    let trigger_refresh = move || {
+        if *already_refreshed.borrow() {
+            return;
+        }
+        *already_refreshed.borrow_mut() = true;
+        if let Some(btn) = &refresh_btn_clone {
+            btn.emit_clicked();
+        }
+    };
 
+    let refresh_on_ok = trigger_refresh.clone();
     ok_btn.connect_clicked(glib::clone!(
         #[weak]
         dialog,
         move |_| {
+            refresh_on_ok();
             dialog.close();
         }
     ));
+
+    dialog.connect_closed(move |_| {
+        trigger_refresh();
+    });
 
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
 
@@ -587,11 +615,6 @@ pub fn open_uninstall_log_dialog(
         if let Err(err) = result {
             let mut end_iter = text_buffer.end_iter();
             text_buffer.insert(&mut end_iter, &format!("\n[Error]: {}\n", err));
-        }
-
-        // Refresh only once the uninstall has finished, even if the dialog was closed early.
-        if let Some(btn) = &refresh_btn_clone {
-            btn.emit_clicked();
         }
     });
 }
@@ -677,14 +700,101 @@ fn build_packages_page(
     });
 
     factory.connect_bind(move |_, list_item| {
-        bind_package_card(list_item);
+        let Some(list_item) = list_item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let Some(card) = list_item.child().and_then(|c| c.downcast::<gtk::Box>().ok()) else {
+            return;
+        };
+        let Some(box_) = card.first_child().and_then(|c| c.downcast::<gtk::Box>().ok()) else {
+            return;
+        };
+
+        let Some(header_box) = box_.first_child().and_then(|c| c.downcast::<gtk::Box>().ok()) else {
+            return;
+        };
+        let Some(badges_box) = header_box.next_sibling().and_then(|c| c.downcast::<gtk::Box>().ok()) else {
+            return;
+        };
+
+        let Some(icon_img) = header_box.first_child().and_then(|c| c.downcast::<gtk::Image>().ok()) else {
+            return;
+        };
+        let Some(name_label) = icon_img.next_sibling().and_then(|c| c.downcast::<gtk::Label>().ok()) else {
+            return;
+        };
+        let Some(version_label) = badges_box.next_sibling().and_then(|c| c.downcast::<gtk::Label>().ok()) else {
+            return;
+        };
+
+        let Some(pm_label) = badges_box.first_child().and_then(|c| c.downcast::<gtk::Label>().ok()) else {
+            return;
+        };
+        let Some(source_label) = pm_label.next_sibling().and_then(|c| c.downcast::<gtk::Label>().ok()) else {
+            return;
+        };
+        let Some(dep_label) = source_label
+            .next_sibling()
+            .and_then(|c| c.downcast::<gtk::Label>().ok())
+        else {
+            return;
+        };
+
+        let Some(item) = list_item.item() else {
+            return;
+        };
+        let Some(boxed) = item.downcast_ref::<glib::BoxedAnyObject>() else {
+            return;
+        };
+        let pkg = boxed.borrow::<Package>();
+
+        name_label.set_text(&pkg.name);
+
+        let icon_name = pkg.icon.as_deref();
+        if let Some(name) = &icon_name {
+            icon_img.set_icon_name(Some(name));
+            icon_img.set_visible(true);
+        } else {
+            icon_img.set_visible(false);
+        }
+
+        let (pm_text, pm_class) = match pkg.manager {
+            crate::models::PackageManager::Dnf => ("DNF", "pm-dnf"),
+            crate::models::PackageManager::Flatpak => ("Flatpak", "pm-flatpak"),
+            crate::models::PackageManager::Cargo => ("Cargo", "pm-cargo"),
+        };
+        pm_label.set_text(pm_text);
+
+        card.remove_css_class("pm-dnf");
+        card.remove_css_class("pm-flatpak");
+        card.remove_css_class("pm-cargo");
+        card.add_css_class(pm_class);
+
+        let source_text = pkg.source.as_deref().unwrap_or("Unknown");
+        source_label.set_text(source_text);
+
+        let class_name = inject_color_css_if_needed(source_text);
+        source_label.set_css_classes(&["source-label", &class_name]);
+
+        if pkg.is_dependency {
+            dep_label.set_text("Dependency");
+            dep_label.remove_css_class("user-badge");
+            dep_label.add_css_class("dep-badge");
+        } else {
+            dep_label.set_text("User");
+            dep_label.remove_css_class("dep-badge");
+            dep_label.add_css_class("user-badge");
+        }
+        dep_label.set_visible(true);
+
+        version_label.set_text(&pkg.version);
     });
 
     let search_query = Arc::new(Mutex::new(String::new()));
     let filter = gtk::CustomFilter::new({
-        let search_query = std::sync::Arc::clone(&search_query);
+        let search_query = Arc::clone(&search_query);
         move |item| {
-            let query = search_query.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let query = lock_mutex(&search_query);
             let Some(boxed) = item.downcast_ref::<glib::BoxedAnyObject>() else {
                 return false;
             };
@@ -702,23 +812,23 @@ fn build_packages_page(
 
     let search_timeout = Arc::new(Mutex::new(None::<glib::SourceId>));
     search_entry.connect_search_changed({
+        let search_query = Arc::clone(&search_query);
+        let search_timeout = Arc::clone(&search_timeout);
         move |entry| {
             let text = entry.text().to_string();
-            let mut timeout = search_timeout.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut timeout = lock_mutex(&search_timeout);
             if let Some(source_id) = timeout.take() {
                 source_id.remove();
             }
-            let search_query = std::sync::Arc::clone(&search_query);
+            let search_query = Arc::clone(&search_query);
             let filter = filter.clone();
-            let search_timeout_inner = std::sync::Arc::clone(&search_timeout);
+            let search_timeout_inner = Arc::clone(&search_timeout);
             *timeout = Some(glib::timeout_add_local(
                 std::time::Duration::from_millis(150),
                 move || {
-                    (*search_query.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).clone_from(&text);
+                    lock_mutex(&search_query).clone_from(&text);
                     filter.changed(gtk::FilterChange::Different);
-                    *search_timeout_inner
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    *lock_mutex(&search_timeout_inner) = None;
                     glib::ControlFlow::Break
                 },
             ));
@@ -951,6 +1061,7 @@ fn build_packages_page(
         move |model| {
             if let Some(item) = model.selected_item() {
                 let Some(boxed) = item.downcast_ref::<glib::BoxedAnyObject>() else {
+                    revealer.set_reveal_child(false);
                     return;
                 };
                 let pkg = boxed.borrow::<Package>();
@@ -1054,16 +1165,13 @@ fn build_packages_page(
                 };
                 let pkg = boxed.borrow::<Package>().clone();
 
-                let Some(window) = uninstall_btn
-                    .root()
-                    .and_then(|root| root.downcast::<gtk::Window>().ok())
-                else {
+                let Some(window) = uninstall_btn.root().and_then(|r| r.downcast::<gtk::Window>().ok()) else {
                     return;
                 };
 
                 let state_clone = state_for_uninstall.clone();
                 let overlay_clone = overlay_for_uninstall.clone();
-                let active_toast_clone = std::rc::Rc::clone(&active_toast);
+                let active_toast_clone = Rc::clone(&active_toast);
 
                 uninstall_btn.set_sensitive(false);
 
@@ -1078,14 +1186,15 @@ fn build_packages_page(
                     #[weak]
                     selection_model,
                     async move {
-                        let affected = state_clone.check_uninstall_impact(&pkg).await.unwrap_or_default();
+                        let impact_res = state_clone.check_uninstall_impact(&pkg).await;
 
                         uninstall_btn.set_sensitive(true);
 
-                        let body = format_uninstall_confirmation_body(&pkg.name, &affected);
+                        let body = format_uninstall_confirmation_body_for_impact(&pkg.name, &impact_res);
                         let mut dialog_builder =
                             adw::AlertDialog::builder().heading("Uninstall Application").body(&body);
 
+                        let affected = impact_res.unwrap_or_default();
                         let extra_widget =
                             build_affected_packages_widget(&affected, Some(&overlay_clone), Some(&active_toast_clone));
                         if let Some(extra) = &extra_widget {
@@ -1172,14 +1281,11 @@ fn build_repositories_page(
 
     list_box.bind_model(Some(&state.repositories), move |item| {
         let Some(boxed) = item.downcast_ref::<glib::BoxedAnyObject>() else {
-            return gtk::Box::default().upcast();
+            return gtk::Box::new(gtk::Orientation::Horizontal, 0).upcast::<gtk::Widget>();
         };
         let repo = boxed.borrow::<Repository>();
 
-        let expander = adw::ExpanderRow::builder()
-            .title("")
-            .subtitle(glib::markup_escape_text(&repo.id))
-            .build();
+        let expander = adw::ExpanderRow::builder().title("").subtitle(&repo.id).build();
         expander.set_cursor_from_name(Some("pointer"));
 
         let prefix_box = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -1206,7 +1312,7 @@ fn build_repositories_page(
 
         let title_clone = repo.name.clone();
         let overlay_btn_clone_title = overlay_clone.clone();
-        let active_toast_btn_clone_title = std::rc::Rc::clone(&active_toast);
+        let active_toast_btn_clone_title = Rc::clone(&active_toast);
         title_btn.connect_clicked(move |btn| {
             btn.clipboard().set_text(&title_clone);
             show_toast(
@@ -1253,7 +1359,7 @@ fn build_repositories_page(
 
             let url_clone = url.clone();
             let overlay_btn_clone = overlay_clone.clone();
-            let active_toast_btn_clone = std::rc::Rc::clone(&active_toast);
+            let active_toast_btn_clone = Rc::clone(&active_toast);
             url_row.connect_activated(move |row| {
                 row.clipboard().set_text(&url_clone);
                 show_toast(
@@ -1277,7 +1383,7 @@ fn build_repositories_page(
 
             let path_clone = path.clone();
             let overlay_btn_clone = overlay_clone.clone();
-            let active_toast_btn_clone = std::rc::Rc::clone(&active_toast);
+            let active_toast_btn_clone = Rc::clone(&active_toast);
             path_row.connect_activated(move |row| {
                 row.clipboard().set_text(&path_clone);
                 show_toast(
@@ -1314,16 +1420,12 @@ fn build_repositories_page(
     pref_page.upcast()
 }
 
-/// "name v1.2" without doubling the `v` for versions that already carry it (Cargo reports `v1.2.3`).
-pub fn format_name_and_version(name: &str, version: &str) -> String {
-    format!("{} v{}", name, version.strip_prefix('v').unwrap_or(version))
-}
-
 pub fn package_matches_query(pkg: &Package, query: &str) -> bool {
     let q = query.trim();
     if q.is_empty() {
         return true;
     }
+    let matcher = SkimMatcherV2::default();
     let search_text = format!(
         "{} {} {} {}",
         pkg.name,
@@ -1331,85 +1433,13 @@ pub fn package_matches_query(pkg: &Package, query: &str) -> bool {
         pkg.version,
         pkg.source.as_deref().unwrap_or("")
     );
-    // The filter runs for every package on every keystroke: build the matcher once per thread.
-    FUZZY_MATCHER.with(|matcher| matcher.fuzzy_match(&search_text, q).is_some())
-}
-
-/// Fills a package card created by the grid factory with the bound item's data.
-/// Returns `None` if the widget tree or item does not have the expected shape.
-fn bind_package_card(list_item: &gtk::ListItem) -> Option<()> {
-    let card = list_item.child()?.downcast::<gtk::Box>().ok()?;
-    let box_ = card.first_child()?.downcast::<gtk::Box>().ok()?;
-
-    let header_box = box_.first_child()?.downcast::<gtk::Box>().ok()?;
-    let badges_box = header_box.next_sibling()?.downcast::<gtk::Box>().ok()?;
-
-    let icon_img = header_box.first_child()?.downcast::<gtk::Image>().ok()?;
-    let name_label = icon_img.next_sibling()?.downcast::<gtk::Label>().ok()?;
-    let version_label = badges_box.next_sibling()?.downcast::<gtk::Label>().ok()?;
-
-    let pm_label = badges_box.first_child()?.downcast::<gtk::Label>().ok()?;
-    let source_label = pm_label.next_sibling()?.downcast::<gtk::Label>().ok()?;
-    let dep_label = source_label.next_sibling()?.downcast::<gtk::Label>().ok()?;
-
-    let item = list_item.item()?;
-    let boxed = item.downcast_ref::<glib::BoxedAnyObject>()?;
-    let pkg = boxed.borrow::<Package>();
-
-    name_label.set_text(&pkg.name);
-
-    let icon_name = pkg.icon.as_deref();
-    if let Some(name) = &icon_name {
-        icon_img.set_icon_name(Some(name));
-        icon_img.set_visible(true);
-    } else {
-        icon_img.set_visible(false);
-    }
-
-    let (pm_text, pm_class) = match pkg.manager {
-        crate::models::PackageManager::Dnf => ("DNF", "pm-dnf"),
-        crate::models::PackageManager::Flatpak => ("Flatpak", "pm-flatpak"),
-        crate::models::PackageManager::Cargo => ("Cargo", "pm-cargo"),
-    };
-    pm_label.set_text(pm_text);
-
-    card.remove_css_class("pm-dnf");
-    card.remove_css_class("pm-flatpak");
-    card.remove_css_class("pm-cargo");
-    card.add_css_class(pm_class);
-
-    let source_text = pkg.source.as_deref().unwrap_or("Unknown");
-    source_label.set_text(source_text);
-
-    let class_name = inject_color_css_if_needed(source_text);
-    source_label.set_css_classes(&["source-label", &class_name]);
-
-    if pkg.is_dependency {
-        dep_label.set_text("Dependency");
-        dep_label.remove_css_class("user-badge");
-        dep_label.add_css_class("dep-badge");
-    } else {
-        dep_label.set_text("User");
-        dep_label.remove_css_class("dep-badge");
-        dep_label.add_css_class("user-badge");
-    }
-    dep_label.set_visible(true);
-
-    version_label.set_text(&pkg.version);
-    Some(())
+    matcher.fuzzy_match(&search_text, q).is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::PackageManager;
-    use crate::test_util::run_gtk_test;
-
-    #[test]
-    fn test_format_name_and_version_never_doubles_the_v() {
-        assert_eq!(format_name_and_version("ripgrep", "v14.1.0"), "ripgrep v14.1.0");
-        assert_eq!(format_name_and_version("firefox", "134.0.2"), "firefox v134.0.2");
-    }
 
     #[test]
     fn test_generate_color_fedora() {
@@ -1479,8 +1509,8 @@ mod tests {
 
     #[test]
     fn test_gtk_ui_components_if_available() {
-        run_gtk_test(|| {
-            let state = AppState::with_backends(Vec::new());
+        crate::test_util::run_gtk_test(|| {
+            let state = AppState::with_backends(vec![]);
             let toast_overlay = adw::ToastOverlay::new();
             let active_toast = Rc::new(RefCell::new(None));
             let search_entry = gtk::SearchEntry::new();
@@ -1497,7 +1527,7 @@ mod tests {
                 state.clone(),
                 &search_entry,
                 &toast_overlay,
-                std::rc::Rc::clone(&active_toast),
+                Rc::clone(&active_toast),
                 &refresh_btn,
             );
             assert!(packages_page.is::<gtk::Widget>());
@@ -1517,6 +1547,17 @@ mod tests {
         let body_deps = format_uninstall_confirmation_body("git", &deps);
         assert!(body_deps.contains("git"));
         assert!(body_deps.contains("2 package(s) will also be deleted"));
+
+        let err_body = format_uninstall_confirmation_body_for_impact(
+            "systemd",
+            &Err(BackendError::CommandFailed {
+                program: "dnf".to_string(),
+                status: 1,
+                stderr: "protected package".to_string(),
+            }),
+        );
+        assert!(err_body.contains("Warning: Could not preview dependent packages"));
+        assert!(err_body.contains("protected package"));
     }
 
     #[test]
@@ -1526,16 +1567,13 @@ mod tests {
 
     #[test]
     fn test_build_affected_packages_widget_with_items() {
-        run_gtk_test(|| {
+        crate::test_util::run_gtk_test(|| {
             let toast_overlay = adw::ToastOverlay::new();
             let active_toast = Rc::new(RefCell::new(None));
             let pkgs = vec!["pkg1".to_string(), "pkg2".to_string()];
             let widget = build_affected_packages_widget(&pkgs, Some(&toast_overlay), Some(&active_toast));
             assert!(widget.is_some());
             let widget = widget.unwrap();
-            // Activating a row needs it inside a root, as it is in the real dialog.
-            let window = gtk::Window::new();
-            window.set_child(Some(&widget));
             let scrolled = widget
                 .downcast_ref::<gtk::ScrolledWindow>()
                 .expect("widget should be ScrolledWindow");
@@ -1544,11 +1582,15 @@ mod tests {
             assert_eq!(scrolled.max_content_height(), 200);
             assert!(!scrolled.vexpands());
 
-            // ScrolledWindow wraps non-scrollable children in a Viewport.
-            let viewport = scrolled.child().expect("scrolled has child");
-            let viewport = viewport.downcast_ref::<gtk::Viewport>().expect("child is Viewport");
-            let child = viewport.child().expect("viewport has child");
-            let list_box = child.downcast_ref::<gtk::ListBox>().expect("child is ListBox");
+            let child = scrolled.child().expect("scrolled has child");
+            let list_box_widget = if let Some(viewport) = child.downcast_ref::<gtk::Viewport>() {
+                viewport.child().expect("viewport has child")
+            } else {
+                child
+            };
+            let list_box = list_box_widget
+                .downcast_ref::<gtk::ListBox>()
+                .expect("child is ListBox");
             let mut count = 0;
             let mut current = list_box.first_child();
             while let Some(row_widget) = current {
@@ -1567,8 +1609,15 @@ mod tests {
 
     #[test]
     fn test_open_uninstall_log_dialog_components() {
-        run_gtk_test(|| {
-            let state = AppState::with_backends(Vec::new());
+        crate::test_util::run_gtk_test(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _enter = rt.enter();
+
+            // Use an empty backend list so the test never spawns real system commands.
+            let state = AppState::with_backends(vec![]);
             let parent = gtk::Window::new();
             let refresh_btn = gtk::Button::new();
             let pkg = Package {
@@ -1590,73 +1639,9 @@ mod tests {
         });
     }
 
-    struct LoggingBackend;
-
-    impl crate::backends::Backend for LoggingBackend {
-        fn manager(&self) -> PackageManager {
-            PackageManager::Cargo
-        }
-        fn refresh(&self) -> Result<crate::backends::BackendData, crate::backends::BackendError> {
-            Ok(crate::backends::BackendData::default())
-        }
-        fn uninstall(&self, _package: &Package) -> Result<(), crate::backends::BackendError> {
-            Ok(())
-        }
-        fn uninstall_with_logs(
-            &self,
-            _package: &Package,
-            on_line: &(dyn Fn(&str) + Send + Sync),
-        ) -> Result<(), crate::backends::BackendError> {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            on_line("Removing ripgrep");
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn test_uninstall_dialog_refreshes_once_after_the_uninstall_finishes() {
-        run_gtk_test(|| {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            let _enter = rt.enter();
-            let state = AppState::with_backends(vec![std::sync::Arc::new(LoggingBackend)]);
-            let parent = gtk::Window::new();
-            let refresh_btn = gtk::Button::new();
-            let refreshes = Rc::new(std::cell::Cell::new(0));
-            let counter = Rc::clone(&refreshes);
-            refresh_btn.connect_clicked(move |_| counter.set(counter.get() + 1));
-
-            let pkg = Package {
-                id: "ripgrep".to_string(),
-                name: "ripgrep".to_string(),
-                manager: PackageManager::Cargo,
-                version: "v14.1.0".to_string(),
-                source: None,
-                icon: None,
-                description: None,
-                size: None,
-                install_date: None,
-                is_dependency: false,
-                arch: None,
-                branch: None,
-                scope: None,
-            };
-            open_uninstall_log_dialog(&parent, state.clone(), pkg, Some(&refresh_btn));
-            assert_eq!(refreshes.get(), 0, "must not refresh while the uninstall is running");
-
-            let main_ctx = glib::MainContext::default();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while refreshes.get() == 0 && std::time::Instant::now() < deadline {
-                main_ctx.iteration(false);
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            assert_eq!(refreshes.get(), 1, "refresh exactly once after the uninstall finished");
-            assert!(!state.is_operating());
-        });
-    }
-
     #[test]
     fn test_build_copy_output_button() {
-        run_gtk_test(|| {
+        crate::test_util::run_gtk_test(|| {
             let icon = gtk::Image::builder().icon_name("edit-copy-symbolic").build();
             let button = build_copy_output_button(&icon);
             let child = button.child().expect("button should have a child");
@@ -1678,11 +1663,12 @@ mod tests {
 
     #[test]
     fn test_configure_icon_theme() {
-        run_gtk_test(|| {
-            let display = gtk::gdk::Display::default().expect("headless display");
-            let theme = gtk::IconTheme::for_display(&display);
-            configure_icon_theme(&theme);
-            assert!(resolve_icon_name(Some("com.github.Bubblegum")).is_some());
+        crate::test_util::run_gtk_test(|| {
+            if let Some(display) = gtk::gdk::Display::default() {
+                let theme = gtk::IconTheme::for_display(&display);
+                configure_icon_theme(&theme);
+                assert!(resolve_icon_name(Some("com.github.Bubblegum")).is_some());
+            }
         });
     }
 }

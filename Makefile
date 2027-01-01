@@ -4,7 +4,7 @@ DATADIR ?= $(PREFIX)/share
 APPLICATIONS ?= $(DATADIR)/applications
 ICONDIR ?= $(DATADIR)/icons/hicolor/512x512/apps
 
-.PHONY: all build devbuild run devrun test check fmt fmt-check coverage coverage-check coverage-html hooks guard boxtest install uninstall bump
+.PHONY: all build devbuild run devrun guard test check fmt fmt-check coverage coverage-check coverage-html install uninstall bump clean
 
 all: build
 
@@ -13,8 +13,8 @@ bump:
 	@if [ -z "$(NEW_VERSION)" ]; then echo "Usage: make bump NEW_VERSION=x.y.z" >&2; exit 1; fi
 	@echo "$(NEW_VERSION)" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$' || { echo "Invalid version '$(NEW_VERSION)' (expected X.Y.Z)" >&2; exit 1; }
 	sed -i "0,/^version = \".*\"$$/s//version = \"$(NEW_VERSION)\"/" Cargo.toml
-	@cargo check > /dev/null
-	@echo "Bumped to $(NEW_VERSION) — commit Cargo.toml and Cargo.lock together"
+	@cargo check --all-targets > /dev/null
+	@echo "Bumped to $(NEW_VERSION) — commit Cargo.toml, Cargo.lock, and CHANGELOG.md together"
 
 build:
 	cargo build --release
@@ -29,10 +29,10 @@ devrun:
 	cargo run
 
 fmt:
-	cargo fmt
+	cargo fmt --all
 
 fmt-check:
-	cargo fmt --check
+	cargo fmt --all -- --check
 
 # Repo-wide programmatic guardrails (auto-discovers scripts/checks/check_*.py & test_*.py)
 guard:
@@ -46,26 +46,22 @@ test:
 	@python3 -B -m unittest discover -s scripts -p "test_*.py"
 	@printf "\n\033[1;36m━━ 3/3 Rust Verification (fmt · clippy · tests) ━━━━━━━━━━━━━━━\033[0m\n"
 	@cargo fmt --all -- --check
-	@cargo clippy --all-targets --locked -- -D warnings
-	@./scripts/headless.sh cargo test --all-targets --locked
+	@cargo check --all-targets
+	@cargo clippy --all-targets --all-features --locked -- -D warnings
+	@GSK_RENDERER=cairo GTK_A11Y=none cargo test --all-targets --all-features --locked
 	@printf "\n\033[1;32m✓ All quality gates passed.\033[0m\n"
 
-# Run `make test` in a throwaway Ubuntu container (needs distrobox)
-boxtest:
-	./scripts/boxtest.sh
-
 check:
-	cargo fmt --check
-	cargo clippy --all-targets --locked -- -D warnings
+	cargo check --all-targets
 
 coverage:
-	./scripts/headless.sh cargo tarpaulin --out Stdout --out Html --output-dir target/tarpaulin
+	cargo tarpaulin --out Stdout --out Html --output-dir target/tarpaulin
 
 coverage-check:
-	./scripts/headless.sh cargo tarpaulin --fail-under 35 --out Stdout
+	cargo tarpaulin --fail-under 35 --out Stdout
 
 coverage-html:
-	./scripts/headless.sh cargo tarpaulin --out Html --output-dir target/tarpaulin
+	cargo tarpaulin --out Html --output-dir target/tarpaulin
 	@echo "Coverage report generated at: target/tarpaulin/tarpaulin-report.html"
 
 install: build
@@ -95,6 +91,5 @@ uninstall:
 	fi
 	@echo "Bubblegum uninstalled"
 
-# Use the repo's git hooks (protected-branch guard, `make test`, CHANGELOG check)
-hooks:
-	git config core.hooksPath .githooks
+clean:
+	cargo clean

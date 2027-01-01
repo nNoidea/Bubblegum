@@ -1,12 +1,21 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::panic,
+        clippy::expect_used,
+        clippy::let_underscore_must_use
+    )
+)]
+
 mod app_state;
 mod backends;
 mod cache;
 mod cli;
 mod models;
-mod ui;
-
 #[cfg(test)]
 mod test_util;
+mod ui;
 
 use app_state::AppState;
 use gtk4 as gtk;
@@ -23,7 +32,7 @@ fn main() -> glib::ExitCode {
     let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("Failed to create tokio runtime: {err}");
+            eprintln!("Failed to create Tokio runtime: {err}");
             return glib::ExitCode::FAILURE;
         }
     };
@@ -109,16 +118,15 @@ fn main() -> glib::ExitCode {
             ",
         );
         if let Some(display) = gtk::gdk::Display::default() {
-            gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
         }
     });
 
     app.connect_activate(move |app| {
-        // Launching Bubblegum again activates the running instance: reuse its window.
-        if let Some(window) = app.active_window() {
-            window.present();
-            return;
-        }
         ui::build_window(app, state.clone());
     });
     app.run()

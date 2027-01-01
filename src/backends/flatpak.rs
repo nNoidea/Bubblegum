@@ -100,6 +100,12 @@ impl Backend for FlatpakBackend {
                 detail: pkg_out.stdout.trim().to_string(),
             });
         }
+        if remote_out.stdout.starts_with("error:") {
+            return Err(BackendError::Parse {
+                backend: PackageManager::Flatpak,
+                detail: remote_out.stdout.trim().to_string(),
+            });
+        }
 
         let packages = parse_flatpak_packages(&pkg_out.stdout);
         let repositories = parse_flatpak_remotes(&remote_out.stdout);
@@ -124,8 +130,6 @@ impl Backend for FlatpakBackend {
                 _ => {}
             }
         }
-        // `--` ends option parsing, so an ID can never be read as a flag.
-        args.push("--");
         args.push(&package.id);
 
         self.runner.run_streaming("flatpak", &args, on_line)?;
@@ -263,7 +267,7 @@ mod tests {
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "flatpak",
-            &["uninstall", "-y", "--system", "--", "org.mozilla.firefox/x86_64/stable"],
+            &["uninstall", "-y", "--system", "org.mozilla.firefox/x86_64/stable"],
             Ok(CommandOutput {
                 status: 0,
                 stdout: "Uninstalled".to_string(),
@@ -271,7 +275,7 @@ mod tests {
             }),
         );
 
-        let backend = FlatpakBackend::new(std::sync::Arc::clone(&mock_runner) as std::sync::Arc<dyn CommandRunner>);
+        let backend = FlatpakBackend::new(Arc::clone(&mock_runner) as Arc<dyn CommandRunner>);
         let pkg = Package {
             id: "org.mozilla.firefox/x86_64/stable".to_string(),
             name: "Firefox".to_string(),
@@ -294,7 +298,7 @@ mod tests {
         assert_eq!(calls[0].0, "flatpak");
         assert_eq!(
             calls[0].1,
-            vec!["uninstall", "-y", "--system", "--", "org.mozilla.firefox/x86_64/stable"]
+            vec!["uninstall", "-y", "--system", "org.mozilla.firefox/x86_64/stable"]
         );
     }
 
@@ -303,7 +307,7 @@ mod tests {
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "flatpak",
-            &["uninstall", "-y", "--user", "--", "org.gnome.Calculator/x86_64/stable"],
+            &["uninstall", "-y", "--user", "org.gnome.Calculator/x86_64/stable"],
             Ok(CommandOutput {
                 status: 0,
                 stdout: "Uninstalled".to_string(),
@@ -311,7 +315,7 @@ mod tests {
             }),
         );
 
-        let backend = FlatpakBackend::new(std::sync::Arc::clone(&mock_runner) as std::sync::Arc<dyn CommandRunner>);
+        let backend = FlatpakBackend::new(Arc::clone(&mock_runner) as Arc<dyn CommandRunner>);
         let pkg = Package {
             id: "org.gnome.Calculator/x86_64/stable".to_string(),
             name: "Calculator".to_string(),
@@ -334,7 +338,7 @@ mod tests {
         assert_eq!(calls[0].0, "flatpak");
         assert_eq!(
             calls[0].1,
-            vec!["uninstall", "-y", "--user", "--", "org.gnome.Calculator/x86_64/stable"]
+            vec!["uninstall", "-y", "--user", "org.gnome.Calculator/x86_64/stable"]
         );
     }
 
@@ -343,7 +347,7 @@ mod tests {
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "flatpak",
-            &["uninstall", "-y", "--", "org.kde.kwrite"],
+            &["uninstall", "-y", "org.kde.kwrite"],
             Err(BackendError::CommandFailed {
                 program: "flatpak".to_string(),
                 status: 1,
@@ -420,7 +424,7 @@ mod tests {
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "flatpak",
-            &["uninstall", "-y", "--user", "--", "org.gnome.Calculator"],
+            &["uninstall", "-y", "--user", "org.gnome.Calculator"],
             Ok(CommandOutput {
                 status: 0,
                 stdout: "Uninstalling org.gnome.Calculator\nDone.\n".to_string(),
@@ -449,15 +453,13 @@ mod tests {
         assert!(
             backend
                 .uninstall_with_logs(&pkg, &|line| {
-                    logs.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(line.to_string());
+                    logs.lock().unwrap().push(line.to_string());
                 })
                 .is_ok()
         );
 
         assert_eq!(
-            *logs.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            *logs.lock().unwrap(),
             vec!["Uninstalling org.gnome.Calculator".to_string(), "Done.".to_string()]
         );
     }

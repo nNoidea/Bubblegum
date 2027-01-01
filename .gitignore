@@ -3,6 +3,10 @@
 # Logs
 *.log
 
+# Python cache
+__pycache__/
+*.pyc
+
 # Editor/IDE
 .vscode/
 .idea/
@@ -14,19 +18,9 @@
 .DS_Store
 Thumbs.db
 
-# Environment
+# Environment & local privacy config
 .env
 .env.*
-
-tarpaulin-report.html
-# Release archives
-*.tar.gz
-
-# Local-only files
-.config/
-TODO.md
 .privacy-denylist
 
-# Python
-__pycache__/
-*.pyc
+tarpaulin-report.html

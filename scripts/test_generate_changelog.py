@@ -19,7 +19,7 @@ class TestGenerateChangelog(unittest.TestCase):
     def test_generate_markdown_formatting(self):
         commits = [
             ("1234567", "feat: new feature"),
-            ("abcdef0", "resolved crash on suspend"),
+            ("abcdef0", "resolved crash on startup"),
             ("9876543", "cleaned up build"),
         ]
         md = generate_markdown(
@@ -32,7 +32,7 @@ class TestGenerateChangelog(unittest.TestCase):
             [
                 "### What's Changed",
                 "- [1234567](https://github.com/nNoidea/Bubblegum/commit/1234567) feat: new feature",
-                "- [abcdef0](https://github.com/nNoidea/Bubblegum/commit/abcdef0) resolved crash on suspend",
+                "- [abcdef0](https://github.com/nNoidea/Bubblegum/commit/abcdef0) resolved crash on startup",
                 "- [9876543](https://github.com/nNoidea/Bubblegum/commit/9876543) cleaned up build",
                 "",
                 "**Full Changelog**: https://github.com/nNoidea/Bubblegum/compare/v0.1.0...v0.1.1",
@@ -59,10 +59,10 @@ class TestGenerateChangelog(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             manifest = Path(tmpdir) / "Cargo.toml"
             manifest.write_text(
-                '[package]\nname = "example-app"\nversion = "0.5.6"\n',
+                '[package]\nname = "example-app"\nversion = "0.1.6"\n',
                 encoding="utf-8",
             )
-            self.assertEqual(read_cargo_version(manifest), "0.5.6")
+            self.assertEqual(read_cargo_version(manifest), "0.1.6")
 
             no_version = Path(tmpdir) / "Cargo.no-ver.toml"
             no_version.write_text('[package]\nname = "example-app"\n', encoding="utf-8")
@@ -74,39 +74,39 @@ class TestGenerateChangelog(unittest.TestCase):
     def test_extract_changelog_section(self):
         changelog = """# Changelog
 
-## 0.5.60
+## 0.1.60
 
 ### New
-- Should not match 0.5.6
+- Should not match 0.1.6
 
-## 0.5.6
+## 0.1.6
 
 ### New
-- Lower memory usage
+- Faster startup
 
 ### Maintenance
-- Fix crash on resume
+- Fix cache race
 
-## 0.5.5
+## 0.1.5
 
 ### Maintenance
 - Older release
 """
-        expected = "### New\n- Lower memory usage\n\n### Maintenance\n- Fix crash on resume"
-        self.assertEqual(extract_changelog_section(changelog, "0.5.6"), expected)
-        self.assertEqual(extract_changelog_section(changelog, "v0.5.6"), expected)
+        expected = "### New\n- Faster startup\n\n### Maintenance\n- Fix cache race"
+        self.assertEqual(extract_changelog_section(changelog, "0.1.6"), expected)
+        self.assertEqual(extract_changelog_section(changelog, "v0.1.6"), expected)
 
         variants = [
-            "## v0.5.6\n\n### New\n- Item\n",
-            "## [0.5.6]\n\n### New\n- Item\n",
-            "## 0.5.6 - 2026-11-29\n\n### New\n- Item\n",
+            "## v0.1.6\n\n### New\n- Item\n",
+            "## [0.1.6]\n\n### New\n- Item\n",
+            "## 0.1.6 - 2026-11-29\n\n### New\n- Item\n",
         ]
         for text in variants:
-            self.assertEqual(extract_changelog_section(text, "0.5.6"), "### New\n- Item")
+            self.assertEqual(extract_changelog_section(text, "0.1.6"), "### New\n- Item")
 
         self.assertIsNone(extract_changelog_section(changelog, "0.9.9"))
         self.assertIsNone(
-            extract_changelog_section("## 0.5.6\n\n## 0.5.5\n- Older\n", "0.5.6")
+            extract_changelog_section("## 0.1.6\n\n## 0.1.5\n- Older\n", "0.1.6")
         )
 
     def test_format_release_notes_with_section_and_fallback(self):
@@ -114,13 +114,13 @@ class TestGenerateChangelog(unittest.TestCase):
         notes = format_release_notes(
             changelog_section=section,
             commits=[("1234567", "ignored commit")],
-            prev_tag="v0.5.5",
+            prev_tag="v0.1.5",
             current_tag="HEAD",
             repo="nNoidea/Bubblegum",
         )
         self.assertEqual(
             notes,
-            f"{section}\n\n**Full Changelog**: https://github.com/nNoidea/Bubblegum/compare/v0.5.5...HEAD",
+            f"{section}\n\n**Full Changelog**: https://github.com/nNoidea/Bubblegum/compare/v0.1.5...HEAD",
         )
 
         notes_no_compare = format_release_notes(
@@ -135,7 +135,7 @@ class TestGenerateChangelog(unittest.TestCase):
         fallback = format_release_notes(
             changelog_section=None,
             commits=[("1234567", "fallback commit")],
-            prev_tag="v0.5.5",
+            prev_tag="v0.1.5",
             current_tag="HEAD",
             repo="nNoidea/Bubblegum",
         )
@@ -143,7 +143,7 @@ class TestGenerateChangelog(unittest.TestCase):
             fallback,
             generate_markdown(
                 commits=[("1234567", "fallback commit")],
-                prev_tag="v0.5.5",
+                prev_tag="v0.1.5",
                 current_tag="HEAD",
                 repo="nNoidea/Bubblegum",
             ),

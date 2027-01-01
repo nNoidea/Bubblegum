@@ -120,7 +120,7 @@ impl Backend for CargoBackend {
         on_line: &(dyn Fn(&str) + Send + Sync),
     ) -> Result<(), BackendError> {
         self.runner
-            .run_streaming("cargo", &["uninstall", "--", &package.name], on_line)?;
+            .run_streaming("cargo", &["uninstall", &package.name], on_line)?;
         Ok(())
     }
 }
@@ -205,7 +205,7 @@ invalid-line
             }),
         );
 
-        let backend = CargoBackend::new(std::sync::Arc::clone(&mock_runner) as std::sync::Arc<dyn CommandRunner>);
+        let backend = CargoBackend::new(Arc::clone(&mock_runner) as Arc<dyn CommandRunner>);
         assert_eq!(backend.manager(), PackageManager::Cargo);
 
         let data = backend.refresh().unwrap();
@@ -270,7 +270,7 @@ invalid-line
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "cargo",
-            &["uninstall", "--", "ripgrep"],
+            &["uninstall", "ripgrep"],
             Ok(CommandOutput {
                 status: 0,
                 stdout: "uninstalled ripgrep".to_string(),
@@ -278,7 +278,7 @@ invalid-line
             }),
         );
 
-        let backend = CargoBackend::new(std::sync::Arc::clone(&mock_runner) as std::sync::Arc<dyn CommandRunner>);
+        let backend = CargoBackend::new(Arc::clone(&mock_runner) as Arc<dyn CommandRunner>);
         let pkg = Package {
             id: "ripgrep".to_string(),
             name: "ripgrep".to_string(),
@@ -299,7 +299,7 @@ invalid-line
         let calls = mock_runner.get_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "cargo");
-        assert_eq!(calls[0].1, vec!["uninstall", "--", "ripgrep"]);
+        assert_eq!(calls[0].1, vec!["uninstall", "ripgrep"]);
     }
 
     #[test]
@@ -307,7 +307,7 @@ invalid-line
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "cargo",
-            &["uninstall", "--", "nonexistent"],
+            &["uninstall", "nonexistent"],
             Err(BackendError::CommandFailed {
                 program: "cargo".to_string(),
                 status: 101,
@@ -371,10 +371,10 @@ invalid-line
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "cargo",
-            &["uninstall", "--", "ripgrep"],
+            &["uninstall", "ripgrep"],
             Ok(CommandOutput {
                 status: 0,
-                stdout: "Removing /home/user/.cargo/bin/rg\n".to_string(),
+                stdout: "Removing target/bin/rg\n".to_string(),
                 stderr: String::new(),
             }),
         );
@@ -400,16 +400,11 @@ invalid-line
         assert!(
             backend
                 .uninstall_with_logs(&pkg, &|line| {
-                    logs.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(line.to_string());
+                    logs.lock().unwrap().push(line.to_string());
                 })
                 .is_ok()
         );
 
-        assert_eq!(
-            *logs.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-            vec!["Removing /home/user/.cargo/bin/rg".to_string()]
-        );
+        assert_eq!(*logs.lock().unwrap(), vec!["Removing target/bin/rg".to_string()]);
     }
 }
