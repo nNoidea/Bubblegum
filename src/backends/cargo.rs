@@ -120,7 +120,7 @@ impl Backend for CargoBackend {
         on_line: &(dyn Fn(&str) + Send + Sync),
     ) -> Result<(), BackendError> {
         self.runner
-            .run_streaming("cargo", &["uninstall", &package.name], on_line)?;
+            .run_streaming("cargo", &["uninstall", "--", &package.name], on_line)?;
         Ok(())
     }
 }
@@ -270,7 +270,7 @@ invalid-line
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "cargo",
-            &["uninstall", "ripgrep"],
+            &["uninstall", "--", "ripgrep"],
             Ok(CommandOutput {
                 status: 0,
                 stdout: "uninstalled ripgrep".to_string(),
@@ -299,7 +299,7 @@ invalid-line
         let calls = mock_runner.get_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "cargo");
-        assert_eq!(calls[0].1, vec!["uninstall", "ripgrep"]);
+        assert_eq!(calls[0].1, vec!["uninstall", "--", "ripgrep"]);
     }
 
     #[test]
@@ -307,7 +307,7 @@ invalid-line
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "cargo",
-            &["uninstall", "nonexistent"],
+            &["uninstall", "--", "nonexistent"],
             Err(BackendError::CommandFailed {
                 program: "cargo".to_string(),
                 status: 101,
@@ -371,7 +371,7 @@ invalid-line
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "cargo",
-            &["uninstall", "ripgrep"],
+            &["uninstall", "--", "ripgrep"],
             Ok(CommandOutput {
                 status: 0,
                 stdout: "Removing target/bin/rg\n".to_string(),

@@ -130,6 +130,7 @@ impl Backend for FlatpakBackend {
                 _ => {}
             }
         }
+        args.push("--");
         args.push(&package.id);
 
         self.runner.run_streaming("flatpak", &args, on_line)?;
@@ -267,7 +268,7 @@ mod tests {
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "flatpak",
-            &["uninstall", "-y", "--system", "org.mozilla.firefox/x86_64/stable"],
+            &["uninstall", "-y", "--system", "--", "org.mozilla.firefox/x86_64/stable"],
             Ok(CommandOutput {
                 status: 0,
                 stdout: "Uninstalled".to_string(),
@@ -298,7 +299,7 @@ mod tests {
         assert_eq!(calls[0].0, "flatpak");
         assert_eq!(
             calls[0].1,
-            vec!["uninstall", "-y", "--system", "org.mozilla.firefox/x86_64/stable"]
+            vec!["uninstall", "-y", "--system", "--", "org.mozilla.firefox/x86_64/stable"]
         );
     }
 
@@ -307,7 +308,7 @@ mod tests {
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "flatpak",
-            &["uninstall", "-y", "--user", "org.gnome.Calculator/x86_64/stable"],
+            &["uninstall", "-y", "--user", "--", "org.gnome.Calculator/x86_64/stable"],
             Ok(CommandOutput {
                 status: 0,
                 stdout: "Uninstalled".to_string(),
@@ -338,7 +339,7 @@ mod tests {
         assert_eq!(calls[0].0, "flatpak");
         assert_eq!(
             calls[0].1,
-            vec!["uninstall", "-y", "--user", "org.gnome.Calculator/x86_64/stable"]
+            vec!["uninstall", "-y", "--user", "--", "org.gnome.Calculator/x86_64/stable"]
         );
     }
 
@@ -347,7 +348,7 @@ mod tests {
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "flatpak",
-            &["uninstall", "-y", "org.kde.kwrite"],
+            &["uninstall", "-y", "--", "org.kde.kwrite"],
             Err(BackendError::CommandFailed {
                 program: "flatpak".to_string(),
                 status: 1,
@@ -424,7 +425,7 @@ mod tests {
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "flatpak",
-            &["uninstall", "-y", "--user", "org.gnome.Calculator"],
+            &["uninstall", "-y", "--user", "--", "org.gnome.Calculator"],
             Ok(CommandOutput {
                 status: 0,
                 stdout: "Uninstalling org.gnome.Calculator\nDone.\n".to_string(),

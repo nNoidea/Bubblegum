@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.8
+
+### Maintenance
+- Fixed DNF uninstall preview parsing so transaction summary lines are ignored and prefix-named dependent packages are no longer hidden.
+- Made DNF desktop icon selection deterministic across refreshes.
+- Added `--` option terminators before package names/IDs in DNF, Flatpak, and Cargo commands.
+- Reused the existing window on relaunch, fixed doubled `vv` in Cargo uninstall dialogs, refreshed packages only after uninstall completes, cached the fuzzy search matcher, and hardened toast dismissal.
+
 ## 0.1.7
 
 ### Maintenance
