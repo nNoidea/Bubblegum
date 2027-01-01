@@ -1,0 +1,19 @@
+name: other
+
+# Pull requests and feature branches: test and build, never release.
+on:
+  pull_request:
+    branches: [ main, dev ]
+  push:
+    branches-ignore: [ main, dev ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml

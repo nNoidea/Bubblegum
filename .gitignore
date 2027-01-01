@@ -19,3 +19,14 @@ Thumbs.db
 .env.*
 
 tarpaulin-report.html
+# Release archives
+*.tar.gz
+
+# Local-only files
+.config/
+TODO.md
+.privacy-denylist
+
+# Python
+__pycache__/
+*.pyc

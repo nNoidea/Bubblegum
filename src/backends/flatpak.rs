@@ -21,33 +21,15 @@ pub fn parse_flatpak_packages(stdout: &str) -> Vec<Package> {
             let name = parts[1].trim().to_string();
             let version = parts[2].trim().to_string();
             let source = parts[3].trim();
-            let description = parts
-                .get(4)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.trim().to_string());
-            let size = parts
-                .get(5)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.trim().to_string());
+            let description = parts.get(4).filter(|s| !s.is_empty()).map(|s| s.trim().to_string());
+            let size = parts.get(5).filter(|s| !s.is_empty()).map(|s| s.trim().to_string());
 
-            let full_ref = parts
-                .get(6)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.trim().to_string());
-            let arch = parts
-                .get(7)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.trim().to_string());
-            let branch = parts
-                .get(8)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.trim().to_string());
-            let scope = parts
-                .get(9)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.trim().to_string());
+            let full_ref = parts.get(6).filter(|s| !s.is_empty()).map(|s| s.trim().to_string());
+            let arch = parts.get(7).filter(|s| !s.is_empty()).map(|s| s.trim().to_string());
+            let branch = parts.get(8).filter(|s| !s.is_empty()).map(|s| s.trim().to_string());
+            let scope = parts.get(9).filter(|s| !s.is_empty()).map(|s| s.trim().to_string());
 
-            let id = full_ref.clone().unwrap_or_else(|| app_id.clone());
+            let id = full_ref.unwrap_or_else(|| app_id.clone());
 
             packages.push(Package {
                 id,
@@ -86,11 +68,7 @@ pub fn parse_flatpak_remotes(stdout: &str) -> Vec<Repository> {
                     name: id,
                     manager: PackageManager::Flatpak,
                     enabled: true,
-                    url: if url.is_empty() {
-                        None
-                    } else {
-                        Some(url.to_string())
-                    },
+                    url: if url.is_empty() { None } else { Some(url.to_string()) },
                     file_path: None,
                     added_date: None,
                 });
@@ -114,9 +92,7 @@ impl Backend for FlatpakBackend {
                 "--columns=application,name,version,origin,description,size,ref,arch,branch,installation",
             ],
         )?;
-        let remote_out = self
-            .runner
-            .run("flatpak", &["remotes", "--columns=name,url"])?;
+        let remote_out = self.runner.run("flatpak", &["remotes", "--columns=name,url"])?;
 
         if pkg_out.stdout.starts_with("error:") {
             return Err(BackendError::Parse {
@@ -128,10 +104,7 @@ impl Backend for FlatpakBackend {
         let packages = parse_flatpak_packages(&pkg_out.stdout);
         let repositories = parse_flatpak_remotes(&remote_out.stdout);
 
-        Ok(BackendData {
-            packages,
-            repositories,
-        })
+        Ok(BackendData { packages, repositories })
     }
 
     fn uninstall(&self, package: &Package) -> Result<(), BackendError> {
@@ -151,6 +124,8 @@ impl Backend for FlatpakBackend {
                 _ => {}
             }
         }
+        // `--` ends option parsing, so an ID can never be read as a flag.
+        args.push("--");
         args.push(&package.id);
 
         self.runner.run_streaming("flatpak", &args, on_line)?;
@@ -165,7 +140,8 @@ mod tests {
 
     const SAMPLE_FLATPAK_PACKAGES: &str = "org.mozilla.firefox\tFirefox\t134.0\tflathub\tFast, Private & Safe Web Browser\t120 MB\torg.mozilla.firefox/x86_64/stable\tx86_64\tstable\tsystem\norg.gnome.Calculator\tCalculator\t47.0\tflathub\t\t\torg.gnome.Calculator/x86_64/stable\tx86_64\tstable\tuser\ninvalid-line\norg.kde.kwrite\tKWrite\t24.08.1\tfedora\n";
 
-    const SAMPLE_FLATPAK_REMOTES: &str = "flathub\thttps://dl.flathub.org/repo/\nfedora\toci+https://registry.fedoraproject.org\ninvalid\n";
+    const SAMPLE_FLATPAK_REMOTES: &str =
+        "flathub\thttps://dl.flathub.org/repo/\nfedora\toci+https://registry.fedoraproject.org\ninvalid\n";
 
     #[test]
     fn test_parse_flatpak_packages() {
@@ -177,10 +153,7 @@ mod tests {
         assert_eq!(pkgs[0].version, "134.0");
         assert_eq!(pkgs[0].source.as_deref(), Some("flathub"));
         assert_eq!(pkgs[0].icon.as_deref(), Some("org.mozilla.firefox"));
-        assert_eq!(
-            pkgs[0].description.as_deref(),
-            Some("Fast, Private & Safe Web Browser")
-        );
+        assert_eq!(pkgs[0].description.as_deref(), Some("Fast, Private & Safe Web Browser"));
         assert_eq!(pkgs[0].size.as_deref(), Some("120 MB"));
         assert_eq!(pkgs[0].manager, PackageManager::Flatpak);
         assert!(!pkgs[0].is_dependency);
@@ -213,18 +186,12 @@ mod tests {
 
         assert_eq!(repos[0].id, "flathub");
         assert_eq!(repos[0].name, "flathub");
-        assert_eq!(
-            repos[0].url.as_deref(),
-            Some("https://dl.flathub.org/repo/")
-        );
+        assert_eq!(repos[0].url.as_deref(), Some("https://dl.flathub.org/repo/"));
         assert_eq!(repos[0].manager, PackageManager::Flatpak);
         assert!(repos[0].enabled);
 
         assert_eq!(repos[1].id, "fedora");
-        assert_eq!(
-            repos[1].url.as_deref(),
-            Some("oci+https://registry.fedoraproject.org")
-        );
+        assert_eq!(repos[1].url.as_deref(), Some("oci+https://registry.fedoraproject.org"));
     }
 
     #[test]
@@ -296,12 +263,7 @@ mod tests {
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "flatpak",
-            &[
-                "uninstall",
-                "-y",
-                "--system",
-                "org.mozilla.firefox/x86_64/stable",
-            ],
+            &["uninstall", "-y", "--system", "--", "org.mozilla.firefox/x86_64/stable"],
             Ok(CommandOutput {
                 status: 0,
                 stdout: "Uninstalled".to_string(),
@@ -309,7 +271,7 @@ mod tests {
             }),
         );
 
-        let backend = FlatpakBackend::new(mock_runner.clone());
+        let backend = FlatpakBackend::new(std::sync::Arc::clone(&mock_runner) as std::sync::Arc<dyn CommandRunner>);
         let pkg = Package {
             id: "org.mozilla.firefox/x86_64/stable".to_string(),
             name: "Firefox".to_string(),
@@ -332,12 +294,7 @@ mod tests {
         assert_eq!(calls[0].0, "flatpak");
         assert_eq!(
             calls[0].1,
-            vec![
-                "uninstall",
-                "-y",
-                "--system",
-                "org.mozilla.firefox/x86_64/stable"
-            ]
+            vec!["uninstall", "-y", "--system", "--", "org.mozilla.firefox/x86_64/stable"]
         );
     }
 
@@ -346,12 +303,7 @@ mod tests {
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "flatpak",
-            &[
-                "uninstall",
-                "-y",
-                "--user",
-                "org.gnome.Calculator/x86_64/stable",
-            ],
+            &["uninstall", "-y", "--user", "--", "org.gnome.Calculator/x86_64/stable"],
             Ok(CommandOutput {
                 status: 0,
                 stdout: "Uninstalled".to_string(),
@@ -359,7 +311,7 @@ mod tests {
             }),
         );
 
-        let backend = FlatpakBackend::new(mock_runner.clone());
+        let backend = FlatpakBackend::new(std::sync::Arc::clone(&mock_runner) as std::sync::Arc<dyn CommandRunner>);
         let pkg = Package {
             id: "org.gnome.Calculator/x86_64/stable".to_string(),
             name: "Calculator".to_string(),
@@ -382,12 +334,7 @@ mod tests {
         assert_eq!(calls[0].0, "flatpak");
         assert_eq!(
             calls[0].1,
-            vec![
-                "uninstall",
-                "-y",
-                "--user",
-                "org.gnome.Calculator/x86_64/stable"
-            ]
+            vec!["uninstall", "-y", "--user", "--", "org.gnome.Calculator/x86_64/stable"]
         );
     }
 
@@ -396,7 +343,7 @@ mod tests {
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "flatpak",
-            &["uninstall", "-y", "org.kde.kwrite"],
+            &["uninstall", "-y", "--", "org.kde.kwrite"],
             Err(BackendError::CommandFailed {
                 program: "flatpak".to_string(),
                 status: 1,
@@ -473,7 +420,7 @@ mod tests {
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "flatpak",
-            &["uninstall", "-y", "--user", "org.gnome.Calculator"],
+            &["uninstall", "-y", "--user", "--", "org.gnome.Calculator"],
             Ok(CommandOutput {
                 status: 0,
                 stdout: "Uninstalling org.gnome.Calculator\nDone.\n".to_string(),
@@ -502,17 +449,16 @@ mod tests {
         assert!(
             backend
                 .uninstall_with_logs(&pkg, &|line| {
-                    logs.lock().unwrap().push(line.to_string());
+                    logs.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(line.to_string());
                 })
                 .is_ok()
         );
 
         assert_eq!(
-            *logs.lock().unwrap(),
-            vec![
-                "Uninstalling org.gnome.Calculator".to_string(),
-                "Done.".to_string()
-            ]
+            *logs.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec!["Uninstalling org.gnome.Calculator".to_string(), "Done.".to_string()]
         );
     }
 }

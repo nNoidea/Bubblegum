@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+python3 -B ./scripts/check_protected_branch.py --commit
+
+# If Cargo.toml is staged, automatically sync and stage Cargo.lock
+if git diff --cached --name-only | grep -q '^Cargo.toml$'; then
+    cargo check --offline --quiet
+    git add Cargo.lock
+fi
+
+exec make test
