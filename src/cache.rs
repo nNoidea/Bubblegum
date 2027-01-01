@@ -19,10 +19,20 @@ pub fn resolve_cache_dir(xdg_cache: Option<&str>, home: Option<&str>) -> PathBuf
     }
 }
 
+#[cfg(not(test))]
 pub fn default_cache_dir() -> PathBuf {
     let xdg = std::env::var("XDG_CACHE_HOME").ok();
     let home = std::env::var("HOME").ok();
     resolve_cache_dir(xdg.as_deref(), home.as_deref())
+}
+
+/// Tests never touch the user's real cache: each test thread gets its own directory under the temp dir.
+#[cfg(test)]
+pub fn default_cache_dir() -> PathBuf {
+    let thread = format!("{:?}", std::thread::current().id()).replace(|c: char| !c.is_ascii_alphanumeric(), "");
+    std::env::temp_dir()
+        .join(format!("bubblegum-test-cache-{}-{thread}", std::process::id()))
+        .join("bubblegum")
 }
 
 pub fn default_cache_path() -> PathBuf {
@@ -38,9 +48,13 @@ pub fn save_cache_to_path(path: &Path, cache: &AppCache) -> Result<(), std::io::
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let data = serde_json::to_string(cache)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    fs::write(path, data)
+    let data = serde_json::to_string(cache).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    // Write to a sibling temp file and rename, so a crash mid-write never leaves a truncated cache.
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, data)?;
+    fs::rename(&tmp_path, path)
 }
 
 pub fn load_cache() -> Option<AppCache> {
@@ -55,6 +69,18 @@ pub fn save_cache(cache: &AppCache) -> Result<(), std::io::Error> {
 mod tests {
     use super::*;
     use crate::models::PackageManager;
+
+    #[test]
+    fn test_save_cache_replaces_atomically_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("bg_cache_atomic_test_{}", std::process::id()));
+        let path = dir.join("cache.json");
+        save_cache_to_path(&path, &AppCache::default()).unwrap();
+        save_cache_to_path(&path, &sample_cache()).unwrap();
+
+        assert_eq!(load_cache_from_path(&path), Some(sample_cache()));
+        assert!(!dir.join("cache.json.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn sample_cache() -> AppCache {
         AppCache {
@@ -109,8 +135,7 @@ mod tests {
 
     #[test]
     fn test_load_cache_malformed_json() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("bg_cache_malformed_{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!("bg_cache_malformed_{}", std::process::id()));
         let cache_path = temp_dir.join("cache.json");
         fs::create_dir_all(&temp_dir).unwrap();
         fs::write(&cache_path, "{ not valid json").unwrap();
@@ -147,24 +172,16 @@ mod tests {
     fn test_save_and_load_default_cache() {
         let cache = sample_cache();
         let path = default_cache_path();
-        // Backup if it exists
-        let backup = if path.exists() {
-            fs::read_to_string(&path).ok()
-        } else {
-            None
-        };
+        assert!(
+            path.starts_with(std::env::temp_dir()),
+            "tests must not use the real cache: {path:?}"
+        );
 
-        let res = save_cache(&cache);
-        assert!(res.is_ok());
+        assert!(save_cache(&cache).is_ok());
+        assert_eq!(load_cache(), Some(cache));
 
-        let loaded = load_cache();
-        assert_eq!(loaded, Some(cache));
-
-        // Restore backup or clean up
-        if let Some(content) = backup {
-            let _ = fs::write(&path, content);
-        } else {
-            let _ = fs::remove_file(&path);
+        if let Some(root) = default_cache_dir().parent() {
+            let _ = fs::remove_dir_all(root);
         }
     }
 }

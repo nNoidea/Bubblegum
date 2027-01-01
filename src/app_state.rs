@@ -13,16 +13,9 @@ use tokio::task;
 pub enum BackendStatus {
     Idle,
     Loading,
-    Loaded {
-        package_count: usize,
-        repo_count: usize,
-    },
-    Unavailable {
-        reason: String,
-    },
-    Failed {
-        error: String,
-    },
+    Loaded { package_count: usize, repo_count: usize },
+    Unavailable { reason: String },
+    Failed { error: String },
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +47,7 @@ impl RefreshSummary {
                 _ => {}
             }
         }
+        failed.sort();
         failed.join("; ")
     }
 }
@@ -110,12 +104,19 @@ impl AppState {
 
     #[cfg(test)]
     pub fn set_custom_cache_path(&self, path: Option<std::path::PathBuf>) {
-        *self.custom_cache_path.lock().unwrap() = path;
+        *self
+            .custom_cache_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
     }
 
     #[cfg(test)]
     pub fn load_from_cache(&self) -> bool {
-        let path = self.custom_cache_path.lock().unwrap().clone();
+        let path = self
+            .custom_cache_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if let Some(ref p) = path {
             self.load_from_cache_path(p)
         } else {
@@ -126,12 +127,8 @@ impl AppState {
     #[cfg(test)]
     pub fn load_from_cache_path(&self, path: &std::path::Path) -> bool {
         if let Some(cache) = crate::cache::load_cache_from_path(path) {
-            let glib_pkgs: Vec<glib::BoxedAnyObject> = cache
-                .packages
-                .iter()
-                .cloned()
-                .map(glib::BoxedAnyObject::new)
-                .collect();
+            let glib_pkgs: Vec<glib::BoxedAnyObject> =
+                cache.packages.iter().cloned().map(glib::BoxedAnyObject::new).collect();
             self.packages.splice(0, self.packages.n_items(), &glib_pkgs);
 
             let glib_repos: Vec<glib::BoxedAnyObject> = cache
@@ -140,8 +137,7 @@ impl AppState {
                 .cloned()
                 .map(glib::BoxedAnyObject::new)
                 .collect();
-            self.repositories
-                .splice(0, self.repositories.n_items(), &glib_repos);
+            self.repositories.splice(0, self.repositories.n_items(), &glib_repos);
 
             let mut counts: HashMap<PackageManager, (usize, usize)> = HashMap::new();
             for pkg in &cache.packages {
@@ -152,7 +148,10 @@ impl AppState {
             }
 
             {
-                let mut statuses = self.backend_statuses.lock().unwrap();
+                let mut statuses = self
+                    .backend_statuses
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for b in &self.backends {
                     let mgr = b.manager();
                     let (p_cnt, r_cnt) = counts.get(&mgr).copied().unwrap_or((0, 0));
@@ -166,7 +165,10 @@ impl AppState {
                 }
             }
 
-            *self.cached_snapshot.lock().unwrap() = Some(cache);
+            *self
+                .cached_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
             true
         } else {
             false
@@ -175,7 +177,11 @@ impl AppState {
 
     pub async fn stream_cache_realtime(&self) {
         #[cfg(test)]
-        let custom_path = self.custom_cache_path.lock().unwrap().clone();
+        let custom_path = self
+            .custom_cache_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         #[cfg(not(test))]
         let custom_path: Option<std::path::PathBuf> = None;
 
@@ -202,8 +208,7 @@ impl AppState {
             .cloned()
             .map(glib::BoxedAnyObject::new)
             .collect();
-        self.repositories
-            .splice(0, self.repositories.n_items(), &glib_repos);
+        self.repositories.splice(0, self.repositories.n_items(), &glib_repos);
 
         let mut counts: HashMap<PackageManager, (usize, usize)> = HashMap::new();
         for pkg in &cache.packages {
@@ -214,7 +219,10 @@ impl AppState {
         }
 
         {
-            let mut statuses = self.backend_statuses.lock().unwrap();
+            let mut statuses = self
+                .backend_statuses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for b in &self.backends {
                 let mgr = b.manager();
                 let (p_cnt, r_cnt) = counts.get(&mgr).copied().unwrap_or((0, 0));
@@ -230,7 +238,10 @@ impl AppState {
 
         let total = cache.packages.len();
         if total == 0 {
-            *self.cached_snapshot.lock().unwrap() = Some(cache);
+            *self
+                .cached_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
             return;
         }
 
@@ -240,8 +251,7 @@ impl AppState {
             .cloned()
             .map(glib::BoxedAnyObject::new)
             .collect();
-        self.packages
-            .splice(0, self.packages.n_items(), &first_chunk);
+        self.packages.splice(0, self.packages.n_items(), &first_chunk);
 
         let mut current_idx = first_batch_size;
         while current_idx < total {
@@ -258,7 +268,10 @@ impl AppState {
             current_idx = next_idx;
         }
 
-        *self.cached_snapshot.lock().unwrap() = Some(cache);
+        *self
+            .cached_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
     }
 
     pub fn is_refreshing(&self) -> bool {
@@ -273,7 +286,10 @@ impl AppState {
     // Test-only helper: production code streams via `uninstall_with_logs`.
     #[cfg(test)]
     pub fn get_statuses(&self) -> HashMap<PackageManager, BackendStatus> {
-        self.backend_statuses.lock().unwrap().clone()
+        self.backend_statuses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub async fn fetch_all(&self) -> Option<RefreshSummary> {
@@ -292,7 +308,10 @@ impl AppState {
 
         // Mark backends as loading
         {
-            let mut statuses = self.backend_statuses.lock().unwrap();
+            let mut statuses = self
+                .backend_statuses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for b in &self.backends {
                 statuses.insert(b.manager(), BackendStatus::Loading);
             }
@@ -300,20 +319,23 @@ impl AppState {
 
         let mut tasks = Vec::new();
         for backend in &self.backends {
-            let b = backend.clone();
-            tasks.push(task::spawn_blocking(move || {
-                let mgr = b.manager();
-                let res = b.refresh();
-                (mgr, res)
-            }));
+            let b = std::sync::Arc::clone(backend);
+            let mgr = b.manager();
+            tasks.push((mgr, task::spawn_blocking(move || b.refresh())));
         }
 
         let mut all_pkgs = Vec::new();
         let mut all_repos = Vec::new();
         let mut new_statuses = HashMap::new();
 
-        for t in tasks {
-            if let Ok((mgr, res)) = t.await {
+        for (mgr, t) in tasks {
+            // A panicking backend must show up as failed, or a partial result would be cached as complete.
+            let res = t.await.unwrap_or_else(|e| {
+                Err(BackendError::Io {
+                    detail: format!("backend task failed: {e}"),
+                })
+            });
+            {
                 match res {
                     Ok(BackendData {
                         mut packages,
@@ -352,12 +374,7 @@ impl AppState {
                         new_statuses.insert(mgr, BackendStatus::Failed { error: err_msg });
                     }
                     Err(err) => {
-                        new_statuses.insert(
-                            mgr,
-                            BackendStatus::Failed {
-                                error: err.to_string(),
-                            },
-                        );
+                        new_statuses.insert(mgr, BackendStatus::Failed { error: err.to_string() });
                     }
                 }
             }
@@ -373,12 +390,18 @@ impl AppState {
         let total_repos = all_repos.len();
 
         {
-            let mut statuses = self.backend_statuses.lock().unwrap();
-            *statuses = new_statuses.clone();
+            let mut statuses = self
+                .backend_statuses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (*statuses).clone_from(&new_statuses);
         }
 
         let is_identical = {
-            let snap = self.cached_snapshot.lock().unwrap();
+            let snap = self
+                .cached_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(ref cached) = *snap {
                 cached.packages == all_pkgs && cached.repositories == all_repos
             } else {
@@ -387,22 +410,18 @@ impl AppState {
         };
 
         if !is_identical {
-            let glib_pkgs: Vec<glib::BoxedAnyObject> = all_pkgs
-                .iter()
-                .cloned()
-                .map(glib::BoxedAnyObject::new)
-                .collect();
+            let glib_pkgs: Vec<glib::BoxedAnyObject> =
+                all_pkgs.iter().cloned().map(glib::BoxedAnyObject::new).collect();
             self.packages.splice(0, self.packages.n_items(), &glib_pkgs);
 
-            let glib_repos: Vec<glib::BoxedAnyObject> = all_repos
-                .iter()
-                .cloned()
-                .map(glib::BoxedAnyObject::new)
-                .collect();
-            self.repositories
-                .splice(0, self.repositories.n_items(), &glib_repos);
+            let glib_repos: Vec<glib::BoxedAnyObject> =
+                all_repos.iter().cloned().map(glib::BoxedAnyObject::new).collect();
+            self.repositories.splice(0, self.repositories.n_items(), &glib_repos);
 
-            *self.cached_snapshot.lock().unwrap() = Some(crate::cache::AppCache {
+            *self
+                .cached_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(crate::cache::AppCache {
                 packages: all_pkgs.clone(),
                 repositories: all_repos.clone(),
             });
@@ -419,7 +438,11 @@ impl AppState {
                 packages: all_pkgs,
                 repositories: all_repos,
             };
-            let custom_path = self.custom_cache_path.lock().unwrap().clone();
+            let custom_path = self
+                .custom_cache_path
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             let _ = task::spawn_blocking(move || {
                 if let Some(path) = custom_path {
                     let _ = crate::cache::save_cache_to_path(&path, &cache_to_save);
@@ -433,15 +456,8 @@ impl AppState {
         Some(summary)
     }
 
-    pub async fn check_uninstall_impact(
-        &self,
-        package: &Package,
-    ) -> Result<Vec<String>, BackendError> {
-        let backend = self
-            .backends
-            .iter()
-            .find(|b| b.manager() == package.manager)
-            .cloned();
+    pub async fn check_uninstall_impact(&self, package: &Package) -> Result<Vec<String>, BackendError> {
+        let backend = self.backends.iter().find(|b| b.manager() == package.manager).cloned();
 
         if let Some(backend) = backend {
             let pkg_clone = package.clone();
@@ -457,11 +473,7 @@ impl AppState {
         }
     }
 
-    pub async fn uninstall_with_logs<F>(
-        &self,
-        package: &Package,
-        on_line: F,
-    ) -> Result<(), BackendError>
+    pub async fn uninstall_with_logs<F>(&self, package: &Package, on_line: F) -> Result<(), BackendError>
     where
         F: Fn(String) + Send + Sync + 'static,
     {
@@ -471,17 +483,13 @@ impl AppState {
             });
         }
 
-        let backend = self
-            .backends
-            .iter()
-            .find(|b| b.manager() == package.manager)
-            .cloned();
+        let backend = self.backends.iter().find(|b| b.manager() == package.manager).cloned();
 
-        let is_operating = self.is_operating.clone();
+        let is_operating = std::sync::Arc::clone(&self.is_operating);
         let pkg_clone = package.clone();
 
         if let Some(backend) = backend {
-            let is_operating_task = is_operating.clone();
+            let is_operating_task = std::sync::Arc::clone(&is_operating);
             task::spawn_blocking(move || {
                 let res = backend.uninstall_with_logs(&pkg_clone, &|line| {
                     on_line(line.to_string());
@@ -538,15 +546,24 @@ mod tests {
         }
 
         fn set_uninstall_result(&self, res: Result<(), BackendError>) {
-            *self.uninstall_result.lock().unwrap() = Some(res);
+            *self
+                .uninstall_result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
         }
 
         fn set_impact_result(&self, res: Result<Vec<String>, BackendError>) {
-            *self.impact_result.lock().unwrap() = Some(res);
+            *self
+                .impact_result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
         }
 
         fn set_log_messages(&self, msgs: Vec<String>) {
-            *self.log_messages.lock().unwrap() = msgs;
+            *self
+                .log_messages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = msgs;
         }
     }
 
@@ -564,7 +581,12 @@ mod tests {
         }
 
         fn check_uninstall_impact(&self, _package: &Package) -> Result<Vec<String>, BackendError> {
-            if let Some(res) = self.impact_result.lock().unwrap().clone() {
+            if let Some(res) = self
+                .impact_result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+            {
                 res
             } else {
                 Ok(Vec::new())
@@ -574,11 +596,11 @@ mod tests {
         fn uninstall(&self, package: &Package) -> Result<(), BackendError> {
             self.uninstalled_packages
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(package.clone());
             self.uninstall_result
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
                 .unwrap()
                 .clone()
@@ -589,7 +611,12 @@ mod tests {
             package: &Package,
             on_line: &(dyn Fn(&str) + Send + Sync),
         ) -> Result<(), BackendError> {
-            for line in self.log_messages.lock().unwrap().iter() {
+            for line in self
+                .log_messages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+            {
                 on_line(line);
             }
             self.uninstall(package)
@@ -635,13 +662,13 @@ mod tests {
 
     #[test]
     fn test_app_state_creation() {
-        let state = AppState::new();
+        let state = AppState::with_backends(Vec::new());
         assert_eq!(state.packages.n_items(), 0);
         assert_eq!(state.repositories.n_items(), 0);
         assert!(!state.is_refreshing());
         assert!(!state.is_operating());
 
-        let cloned = state.clone();
+        let cloned = state;
         assert_eq!(cloned.packages.n_items(), 0);
     }
 
@@ -708,6 +735,43 @@ mod tests {
         });
     }
 
+    struct PanickingBackend;
+
+    impl Backend for PanickingBackend {
+        fn manager(&self) -> PackageManager {
+            PackageManager::Cargo
+        }
+        fn refresh(&self) -> Result<BackendData, BackendError> {
+            panic!("backend exploded");
+        }
+        fn uninstall(&self, _package: &Package) -> Result<(), BackendError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_fetch_all_reports_a_panicking_backend_as_failed() {
+        let ok = Arc::new(MockBackend::new(PackageManager::Flatpak, Ok(BackendData::default())));
+        let state = AppState::with_backends(vec![ok as Arc<dyn Backend>, Arc::new(PanickingBackend)]);
+        let temp_dir = std::env::temp_dir().join(format!("bg_panic_backend_test_{}", std::process::id()));
+        let cache_path = temp_dir.join("cache.json");
+        state.set_custom_cache_path(Some(cache_path.clone()));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let summary = rt.block_on(state.fetch_all()).unwrap();
+
+        assert!(matches!(
+            summary.statuses.get(&PackageManager::Cargo),
+            Some(BackendStatus::Failed { .. })
+        ));
+        assert!(!summary.is_all_successful());
+        assert!(!cache_path.exists(), "a partial refresh must not be cached");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     #[test]
     fn test_app_state_prevent_overlapping_refresh() {
         let state = AppState::with_backends(vec![]);
@@ -732,17 +796,21 @@ mod tests {
             .unwrap();
 
         rt.block_on(async {
-            let b_dnf = Arc::new(MockBackend::new(
-                PackageManager::Dnf,
-                Ok(BackendData::default()),
-            ));
-            let state = AppState::with_backends(vec![b_dnf.clone()]);
+            let b_dnf = Arc::new(MockBackend::new(PackageManager::Dnf, Ok(BackendData::default())));
+            let state = AppState::with_backends(vec![std::sync::Arc::clone(&b_dnf) as std::sync::Arc<dyn Backend>]);
 
             let pkg = make_test_package("my-app", false, None);
 
             // Success uninstall
             assert!(state.uninstall(&pkg).await.is_ok());
-            assert_eq!(b_dnf.uninstalled_packages.lock().unwrap().len(), 1);
+            assert_eq!(
+                b_dnf
+                    .uninstalled_packages
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len(),
+                1
+            );
 
             // Failure uninstall
             b_dnf.set_uninstall_result(Err(BackendError::CommandFailed {
@@ -773,14 +841,11 @@ mod tests {
             .unwrap();
 
         rt.block_on(async {
-            let b_dnf = Arc::new(MockBackend::new(
-                PackageManager::Dnf,
-                Ok(BackendData::default()),
-            ));
+            let b_dnf = Arc::new(MockBackend::new(PackageManager::Dnf, Ok(BackendData::default())));
             b_dnf.set_impact_result(Ok(vec!["dep1".to_string(), "dep2".to_string()]));
             b_dnf.set_log_messages(vec!["step 1".to_string(), "step 2".to_string()]);
 
-            let state = AppState::with_backends(vec![b_dnf.clone()]);
+            let state = AppState::with_backends(vec![std::sync::Arc::clone(&b_dnf) as std::sync::Arc<dyn Backend>]);
             let pkg = make_test_package("my-app", false, None);
 
             // Impact check
@@ -789,18 +854,21 @@ mod tests {
 
             // Streaming uninstall
             let logs = Arc::new(Mutex::new(Vec::new()));
-            let logs_clone = logs.clone();
+            let logs_clone = std::sync::Arc::clone(&logs);
             assert!(
                 state
                     .uninstall_with_logs(&pkg, move |line| {
-                        logs_clone.lock().unwrap().push(line);
+                        logs_clone
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(line);
                     })
                     .await
                     .is_ok()
             );
 
             assert_eq!(
-                *logs.lock().unwrap(),
+                *logs.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
                 vec!["step 1".to_string(), "step 2".to_string()]
             );
 
@@ -809,12 +877,7 @@ mod tests {
                 manager: PackageManager::Flatpak,
                 ..pkg.clone()
             };
-            assert!(
-                state
-                    .uninstall_with_logs(&flatpak_pkg, |_| {})
-                    .await
-                    .is_err()
-            );
+            assert!(state.uninstall_with_logs(&flatpak_pkg, |_| {}).await.is_err());
             assert_eq!(
                 state.check_uninstall_impact(&flatpak_pkg).await.unwrap(),
                 Vec::<String>::new()
@@ -824,8 +887,7 @@ mod tests {
 
     #[test]
     fn test_app_state_load_from_cache_path_success() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("bg_appstate_cache_{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!("bg_appstate_cache_{}", std::process::id()));
         let cache_path = temp_dir.join("cache.json");
 
         let pkg = make_test_package("cached-app", false, Some("cached-icon"));
@@ -844,10 +906,7 @@ mod tests {
         };
         crate::cache::save_cache_to_path(&cache_path, &cache).unwrap();
 
-        let b_dnf = Arc::new(MockBackend::new(
-            PackageManager::Dnf,
-            Ok(BackendData::default()),
-        ));
+        let b_dnf = Arc::new(MockBackend::new(PackageManager::Dnf, Ok(BackendData::default())));
         let state = AppState::with_backends(vec![b_dnf]);
 
         assert!(state.load_from_cache_path(&cache_path));
@@ -876,8 +935,7 @@ mod tests {
 
     #[test]
     fn test_app_state_load_from_cache_default() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("bg_default_cache_test_{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!("bg_default_cache_test_{}", std::process::id()));
         let cache_file = temp_dir.join("cache.json");
         let cache = crate::cache::AppCache {
             packages: vec![make_test_package("default-cached", false, None)],
@@ -886,7 +944,7 @@ mod tests {
         crate::cache::save_cache_to_path(&cache_file, &cache).unwrap();
 
         let state = AppState::with_backends(vec![]);
-        state.set_custom_cache_path(Some(cache_file.clone()));
+        state.set_custom_cache_path(Some(cache_file));
         assert!(state.load_from_cache());
         assert_eq!(state.packages.n_items(), 1);
 
@@ -898,8 +956,7 @@ mod tests {
 
     #[test]
     fn test_app_state_load_initial_cache_and_stream_remaining() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("bg_stream_cache_test_{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!("bg_stream_cache_test_{}", std::process::id()));
         let cache_file = temp_dir.join("cache.json");
 
         let mut pkgs = Vec::new();
@@ -949,8 +1006,7 @@ mod tests {
 
     #[test]
     fn test_app_state_fetch_all_persists_cache_and_skips_identical() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("bg_fetch_cache_test_{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!("bg_fetch_cache_test_{}", std::process::id()));
         let cache_file = temp_dir.join("cache.json");
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -995,8 +1051,7 @@ mod tests {
 
     #[test]
     fn test_app_state_fetch_all_does_not_persist_cache_on_failure() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("bg_fetch_fail_test_{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!("bg_fetch_fail_test_{}", std::process::id()));
         let cache_file = temp_dir.join("cache.json");
 
         let rt = tokio::runtime::Builder::new_current_thread()

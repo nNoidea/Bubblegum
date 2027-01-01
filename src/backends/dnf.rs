@@ -1,15 +1,33 @@
 use super::{Backend, BackendData, BackendError, CommandRunner};
 use crate::models::{Package, PackageManager, Repository};
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Where DNF keeps its `.repo` files on the host.
+const SYSTEM_REPOS_DIR: &str = "/etc/yum.repos.d";
+/// Where installed apps put their `.desktop` files (used for package icons).
+const SYSTEM_APPS_DIR: &str = "/usr/share/applications";
 
 pub struct DnfBackend {
     runner: Arc<dyn CommandRunner>,
+    repos_dir: PathBuf,
+    apps_dir: PathBuf,
 }
 
 impl DnfBackend {
     pub fn new(runner: Arc<dyn CommandRunner>) -> Self {
-        Self { runner }
+        Self::with_dirs(runner, PathBuf::from(SYSTEM_REPOS_DIR), PathBuf::from(SYSTEM_APPS_DIR))
+    }
+
+    /// Reads `.repo` files from `repos_dir` and `.desktop` files from `apps_dir`
+    /// instead of the host directories, so tests stay hermetic.
+    pub fn with_dirs(runner: Arc<dyn CommandRunner>, repos_dir: PathBuf, apps_dir: PathBuf) -> Self {
+        Self {
+            runner,
+            repos_dir,
+            apps_dir,
+        }
     }
 
     pub fn get_repositories(&self) -> Result<Vec<Repository>, BackendError> {
@@ -17,7 +35,7 @@ impl DnfBackend {
         use std::os::unix::fs::MetadataExt;
 
         let mut repos = Vec::new();
-        if let Ok(entries) = fs::read_dir("/etc/yum.repos.d/") {
+        if let Ok(entries) = fs::read_dir(&self.repos_dir) {
             for entry in entries.filter_map(std::io::Result::ok) {
                 let path = entry.path();
                 if path.extension().is_some_and(|ext| ext == "repo") {
@@ -26,8 +44,7 @@ impl DnfBackend {
                     let added_date = meta.and_then(|m| {
                         #[cfg(unix)]
                         {
-                            chrono::DateTime::from_timestamp(m.ctime(), 0)
-                                .map(|dt| dt.naive_local().date())
+                            chrono::DateTime::from_timestamp(m.ctime(), 0).map(|dt| dt.naive_local().date())
                         }
                         #[cfg(not(unix))]
                         {
@@ -59,9 +76,8 @@ pub fn parse_desktop_file_content(content: &str) -> Option<String> {
     icon
 }
 
-fn build_desktop_icon_map() -> std::collections::HashMap<String, String> {
+fn build_desktop_icon_map(apps_dir: &Path) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();
-    let apps_dir = std::path::Path::new("/usr/share/applications");
     if let Ok(entries) = std::fs::read_dir(apps_dir) {
         for entry in entries.filter_map(std::io::Result::ok) {
             let path = entry.path();
@@ -77,10 +93,26 @@ fn build_desktop_icon_map() -> std::collections::HashMap<String, String> {
     map
 }
 
-pub fn parse_dnf_repoquery_output(
-    stdout: &str,
-    icon_map: &std::collections::HashMap<String, String>,
-) -> Vec<Package> {
+/// Picks the icon for a package from the `.desktop` icon map and reports whether the package is a GUI app.
+/// An exact desktop-file name wins; otherwise the alphabetically first desktop file with a dot-separated
+/// component equal to the package name is used, so the result never depends on `HashMap` order.
+fn resolve_package_icon(pkg_name: &str, icon_map: &std::collections::HashMap<String, String>) -> (String, bool) {
+    let pkg_lower = pkg_name.to_lowercase();
+    let matched = icon_map.get(&pkg_lower).or_else(|| {
+        icon_map
+            .iter()
+            .filter(|(stem, _)| stem.split('.').any(|part| part == pkg_lower))
+            .min_by(|a, b| a.0.cmp(b.0))
+            .map(|(_, icon)| icon)
+    });
+    match matched {
+        Some(icon) if !icon.is_empty() => (icon.clone(), true),
+        Some(_) => (pkg_name.to_string(), true),
+        None => (pkg_name.to_string(), false),
+    }
+}
+
+pub fn parse_dnf_repoquery_output(stdout: &str, icon_map: &std::collections::HashMap<String, String>) -> Vec<Package> {
     let mut packages = Vec::new();
     for line in stdout.lines() {
         let parts: Vec<&str> = line.split('\t').collect();
@@ -102,27 +134,7 @@ pub fn parse_dnf_repoquery_output(
                 pkg_name.clone()
             };
 
-            let pkg_lower = pkg_name.to_lowercase();
-            let mut icon_name = pkg_name.clone();
-            let mut is_gui = false;
-
-            if let Some(exact_icon) = icon_map.get(&pkg_lower) {
-                if !exact_icon.is_empty() {
-                    icon_name = exact_icon.clone();
-                }
-                is_gui = true;
-            } else {
-                for (stem, icon) in icon_map {
-                    let stem_parts: Vec<&str> = stem.split('.').collect();
-                    if stem_parts.contains(&pkg_lower.as_str()) {
-                        if !icon.is_empty() {
-                            icon_name = icon.clone();
-                        }
-                        is_gui = true;
-                        break;
-                    }
-                }
-            }
+            let (icon_name, is_gui) = resolve_package_icon(&pkg_name, icon_map);
 
             let summary = if summary_raw.is_empty() {
                 None
@@ -135,9 +147,8 @@ pub fn parse_dnf_repoquery_output(
                 format!("{:.1} MB", mb)
             });
 
-            let date_str = install_time.and_then(|t| {
-                chrono::DateTime::from_timestamp(t, 0).map(|dt| dt.format("%b %e, %Y").to_string())
-            });
+            let date_str = install_time
+                .and_then(|t| chrono::DateTime::from_timestamp(t, 0).map(|dt| dt.format("%b %e, %Y").to_string()));
 
             let mut is_dependency = reason.to_lowercase().contains("depend");
             if is_gui {
@@ -159,11 +170,7 @@ pub fn parse_dnf_repoquery_output(
                 size: size_str,
                 install_date: date_str,
                 is_dependency,
-                arch: if arch_str.is_empty() {
-                    None
-                } else {
-                    Some(arch_str)
-                },
+                arch: if arch_str.is_empty() { None } else { Some(arch_str) },
                 branch: None,
                 scope: None,
             });
@@ -177,27 +184,7 @@ pub fn parse_dnf_repoquery_output(
             let install_time = parts[5].parse::<i64>().ok();
             let reason = parts[6];
 
-            let pkg_lower = pkg_name.to_lowercase();
-            let mut icon_name = pkg_name.clone();
-            let mut is_gui = false;
-
-            if let Some(exact_icon) = icon_map.get(&pkg_lower) {
-                if !exact_icon.is_empty() {
-                    icon_name = exact_icon.clone();
-                }
-                is_gui = true;
-            } else {
-                for (stem, icon) in icon_map {
-                    let stem_parts: Vec<&str> = stem.split('.').collect();
-                    if stem_parts.contains(&pkg_lower.as_str()) {
-                        if !icon.is_empty() {
-                            icon_name = icon.clone();
-                        }
-                        is_gui = true;
-                        break;
-                    }
-                }
-            }
+            let (icon_name, is_gui) = resolve_package_icon(&pkg_name, icon_map);
 
             let summary = if summary_raw.is_empty() {
                 None
@@ -210,9 +197,8 @@ pub fn parse_dnf_repoquery_output(
                 format!("{:.1} MB", mb)
             });
 
-            let date_str = install_time.and_then(|t| {
-                chrono::DateTime::from_timestamp(t, 0).map(|dt| dt.format("%b %e, %Y").to_string())
-            });
+            let date_str = install_time
+                .and_then(|t| chrono::DateTime::from_timestamp(t, 0).map(|dt| dt.format("%b %e, %Y").to_string()));
 
             let mut is_dependency = reason.to_lowercase().contains("depend");
             if is_gui {
@@ -283,7 +269,7 @@ pub fn parse_repo_file_content(
     if !current_id.is_empty() {
         repos.push(Repository {
             id: current_id.clone(),
-            name: current_id.clone(),
+            name: current_id,
             manager: PackageManager::Dnf,
             enabled,
             url: current_url,
@@ -304,9 +290,10 @@ pub fn parse_dnf_remove_simulation(stdout: &str, target_pkg: &str) -> Vec<String
             continue;
         }
 
-        if trimmed.starts_with("Removing:")
-            || trimmed.starts_with("Removing dependent packages:")
-            || trimmed.starts_with("Removing unused dependencies:")
+        // Exact matches only: the transaction summary has lines like "Removing: 4 packages".
+        if trimmed == "Removing:"
+            || trimmed == "Removing dependent packages:"
+            || trimmed == "Removing unused dependencies:"
         {
             in_removing_section = true;
             continue;
@@ -329,9 +316,9 @@ pub fn parse_dnf_remove_simulation(stdout: &str, target_pkg: &str) -> Vec<String
                 continue;
             }
             if let Some(pkg_name) = trimmed.split_whitespace().next() {
-                let is_target =
-                    pkg_name == target_pkg || target_pkg.starts_with(&format!("{}-", pkg_name));
-                if !is_target {
+                // The first column is the bare package name, so only an exact match is the target itself.
+                // (A prefix match would hide e.g. `python3` when removing `python3-foo`.)
+                if pkg_name != target_pkg {
                     packages.push(pkg_name.to_string());
                 }
             }
@@ -366,14 +353,11 @@ impl Backend for DnfBackend {
             });
         }
 
-        let icon_map = build_desktop_icon_map();
+        let icon_map = build_desktop_icon_map(&self.apps_dir);
         let packages = parse_dnf_repoquery_output(&output.stdout, &icon_map);
         let repositories = self.get_repositories()?;
 
-        Ok(BackendData {
-            packages,
-            repositories,
-        })
+        Ok(BackendData { packages, repositories })
     }
 
     fn check_uninstall_impact(&self, package: &Package) -> Result<Vec<String>, BackendError> {
@@ -385,14 +369,13 @@ impl Backend for DnfBackend {
 
         let output = self
             .runner
-            .run_command("dnf", &["remove", "--assumeno", pkg_identifier])?;
+            .run_command("dnf", &["remove", "--assumeno", "--", pkg_identifier])?;
 
         Ok(parse_dnf_remove_simulation(&output.stdout, &package.name))
     }
 
     fn uninstall(&self, package: &Package) -> Result<(), BackendError> {
-        self.runner
-            .run("pkexec", &["dnf", "remove", "-y", &package.id])?;
+        self.runner.run("pkexec", &["dnf", "remove", "-y", "--", &package.id])?;
         Ok(())
     }
 
@@ -402,21 +385,26 @@ impl Backend for DnfBackend {
         on_line: &(dyn Fn(&str) + Send + Sync),
     ) -> Result<(), BackendError> {
         self.runner
-            .run_streaming("pkexec", &["dnf", "remove", "-y", &package.id], on_line)?;
+            .run_streaming("pkexec", &["dnf", "remove", "-y", "--", &package.id], on_line)?;
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// A backend whose host directories do not exist, so nothing leaks in from the machine running the tests.
+    fn test_backend(runner: std::sync::Arc<dyn CommandRunner>) -> DnfBackend {
+        let missing = std::env::temp_dir().join("bubblegum-test-missing-dir-does-not-exist");
+        DnfBackend::with_dirs(runner, missing.clone(), missing)
+    }
+
     use super::*;
     use crate::backends::runner::{CommandOutput, MockCommandRunner};
     use std::collections::HashMap;
 
     #[test]
     fn test_parse_desktop_file_content() {
-        let desktop_valid =
-            "[Desktop Entry]\nName=Firefox\nIcon=org.mozilla.firefox\nType=Application\n";
+        let desktop_valid = "[Desktop Entry]\nName=Firefox\nIcon=org.mozilla.firefox\nType=Application\n";
         assert_eq!(
             parse_desktop_file_content(desktop_valid),
             Some("org.mozilla.firefox".to_string())
@@ -476,10 +464,7 @@ mod tests {
     fn test_parse_dnf_repoquery_output_legacy_7_columns() {
         let mut icon_map = HashMap::new();
         icon_map.insert("firefox".to_string(), "org.mozilla.firefox".to_string());
-        icon_map.insert(
-            "org.gnome.calculator".to_string(),
-            "gnome-calculator".to_string(),
-        );
+        icon_map.insert("org.gnome.calculator".to_string(), "gnome-calculator".to_string());
 
         let sample = "firefox\t134.0.2\t@fedora\tWeb Browser\t104857600\t1704067200\tUser\n\
                       calculator\t47.0\t@updates\tCalculator app\t2097152\t1704067200\tDependency\n\
@@ -528,8 +513,7 @@ baseurl=http://download.example/pub/fedora/linux/releases/$releasever/Everything
 enabled=0
 "#;
 
-        let repos =
-            parse_repo_file_content(repo_content, Some("/etc/yum.repos.d/fedora.repo"), None);
+        let repos = parse_repo_file_content(repo_content, Some("/etc/yum.repos.d/fedora.repo"), None);
         assert_eq!(repos.len(), 2);
 
         assert_eq!(repos[0].id, "fedora");
@@ -537,23 +521,16 @@ enabled=0
         assert!(repos[0].enabled);
         assert_eq!(
             repos[0].url.as_deref(),
-            Some(
-                "https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch"
-            )
+            Some("https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch")
         );
-        assert_eq!(
-            repos[0].file_path.as_deref(),
-            Some("/etc/yum.repos.d/fedora.repo")
-        );
+        assert_eq!(repos[0].file_path.as_deref(), Some("/etc/yum.repos.d/fedora.repo"));
 
         assert_eq!(repos[1].id, "fedora-debuginfo");
         assert_eq!(repos[1].name, "fedora-debuginfo");
         assert!(!repos[1].enabled);
         assert_eq!(
             repos[1].url.as_deref(),
-            Some(
-                "http://download.example/pub/fedora/linux/releases/$releasever/Everything/$basearch/debug/tree/"
-            )
+            Some("http://download.example/pub/fedora/linux/releases/$releasever/Everything/$basearch/debug/tree/")
         );
     }
 
@@ -575,11 +552,56 @@ enabled=0
             }),
         );
 
-        let backend = DnfBackend::new(mock_runner);
+        let backend = test_backend(mock_runner);
         assert_eq!(backend.manager(), PackageManager::Dnf);
         let data = backend.refresh().unwrap();
         assert_eq!(data.packages.len(), 1);
         assert_eq!(data.packages[0].id, "firefox-134.0.2-1.fc41.x86_64");
+    }
+
+    #[test]
+    fn test_dnf_backend_refresh_reads_only_the_injected_dirs() {
+        let root = std::env::temp_dir().join(format!("bg_dnf_dirs_test_{}", std::process::id()));
+        let repos_dir = root.join("repos");
+        let apps_dir = root.join("apps");
+        std::fs::create_dir_all(&repos_dir).unwrap();
+        std::fs::create_dir_all(&apps_dir).unwrap();
+        std::fs::write(
+            repos_dir.join("example.repo"),
+            "[example]\nname=Example\nbaseurl=https://example.com/repo\nenabled=1\n",
+        )
+        .unwrap();
+        std::fs::write(repos_dir.join("ignored.txt"), "[not-a-repo]\n").unwrap();
+        std::fs::write(
+            apps_dir.join("org.example.Demo.desktop"),
+            "[Desktop Entry]\nIcon=org.example.Demo\n",
+        )
+        .unwrap();
+
+        let mock_runner = Arc::new(MockCommandRunner::new());
+        mock_runner.set_response(
+            "dnf",
+            &[
+                "repoquery",
+                "--installed",
+                "--qf",
+                "%{name}\t%{version}\t%{release}\t%{arch}\t%{from_repo}\t%{summary}\t%{installsize}\t%{installtime}\t%{reason}\n",
+            ],
+            Ok(CommandOutput {
+                status: 0,
+                stdout: "org.example.Demo\t1.0\t1\tx86_64\texample\tDemo\t1\t1704067200\tUser\n".to_string(),
+                stderr: String::new(),
+            }),
+        );
+
+        let backend = DnfBackend::with_dirs(mock_runner, repos_dir, apps_dir);
+        let data = backend.refresh().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(data.repositories.len(), 1);
+        assert_eq!(data.repositories[0].id, "example");
+        assert_eq!(data.packages.len(), 1);
+        assert_eq!(data.packages[0].icon.as_deref(), Some("org.example.Demo"));
     }
 
     #[test]
@@ -598,7 +620,7 @@ enabled=0
             }),
         );
 
-        let backend = DnfBackend::new(mock_runner);
+        let backend = test_backend(mock_runner);
         let err = backend.refresh().unwrap_err();
         assert_eq!(
             err,
@@ -613,7 +635,7 @@ enabled=0
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "pkexec",
-            &["dnf", "remove", "-y", "firefox-134.0.2-1.fc41.x86_64"],
+            &["dnf", "remove", "-y", "--", "firefox-134.0.2-1.fc41.x86_64"],
             Ok(CommandOutput {
                 status: 0,
                 stdout: "Removed".to_string(),
@@ -621,7 +643,7 @@ enabled=0
             }),
         );
 
-        let backend = DnfBackend::new(mock_runner.clone());
+        let backend = test_backend(std::sync::Arc::clone(&mock_runner) as std::sync::Arc<dyn CommandRunner>);
         let pkg = Package {
             id: "firefox-134.0.2-1.fc41.x86_64".to_string(),
             name: "firefox".to_string(),
@@ -644,7 +666,7 @@ enabled=0
         assert_eq!(calls[0].0, "pkexec");
         assert_eq!(
             calls[0].1,
-            vec!["dnf", "remove", "-y", "firefox-134.0.2-1.fc41.x86_64"]
+            vec!["dnf", "remove", "-y", "--", "firefox-134.0.2-1.fc41.x86_64"]
         );
     }
 
@@ -653,7 +675,7 @@ enabled=0
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "pkexec",
-            &["dnf", "remove", "-y", "some-pkg"],
+            &["dnf", "remove", "-y", "--", "some-pkg"],
             Err(BackendError::CommandFailed {
                 program: "pkexec".to_string(),
                 status: 1,
@@ -661,7 +683,7 @@ enabled=0
             }),
         );
 
-        let backend = DnfBackend::new(mock_runner);
+        let backend = test_backend(mock_runner);
         let pkg = Package {
             id: "some-pkg".to_string(),
             name: "some-pkg".to_string(),
@@ -706,7 +728,7 @@ enabled=0
             }),
         );
 
-        let backend = DnfBackend::new(mock_runner);
+        let backend = test_backend(mock_runner);
         let err = backend.refresh().unwrap_err();
         match err {
             BackendError::Parse { backend, detail } => {
@@ -763,11 +785,34 @@ Transaction Summary:
     }
 
     #[test]
+    fn test_parse_dnf_remove_simulation_keeps_packages_that_prefix_the_target() {
+        let sample = "Removing:\n python3-foo  noarch  1.0-1.fc44  fedora  1.0 MiB\nRemoving dependent packages:\n python3  x86_64  3.14-1.fc44  fedora  30 MiB\n\nTransaction Summary:\n Removing:          2 packages\nIs this ok [y/N]: Operation aborted by the user.\n";
+        assert_eq!(
+            parse_dnf_remove_simulation(sample, "python3-foo"),
+            vec!["python3".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_resolve_package_icon_is_deterministic() {
+        let mut icon_map = std::collections::HashMap::new();
+        icon_map.insert("org.b.tool".to_string(), "icon-b".to_string());
+        icon_map.insert("org.a.tool".to_string(), "icon-a".to_string());
+        icon_map.insert("org.c.tool".to_string(), "icon-c".to_string());
+        for _ in 0..20 {
+            assert_eq!(resolve_package_icon("tool", &icon_map), ("icon-a".to_string(), true));
+        }
+        icon_map.insert("tool".to_string(), "exact".to_string());
+        assert_eq!(resolve_package_icon("Tool", &icon_map), ("exact".to_string(), true));
+        assert_eq!(resolve_package_icon("other", &icon_map), ("other".to_string(), false));
+    }
+
+    #[test]
     fn test_dnf_backend_check_uninstall_impact_success() {
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "dnf",
-            &["remove", "--assumeno", "f3d-3.5.0.x86_64"],
+            &["remove", "--assumeno", "--", "f3d-3.5.0.x86_64"],
             Ok(CommandOutput {
                 status: 1,
                 stdout: r#"
@@ -785,7 +830,7 @@ Transaction Summary:
             }),
         );
 
-        let backend = DnfBackend::new(mock_runner);
+        let backend = test_backend(mock_runner);
         let pkg = Package {
             id: "f3d-3.5.0.x86_64".to_string(),
             name: "f3d".to_string(),
@@ -811,13 +856,13 @@ Transaction Summary:
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "dnf",
-            &["remove", "--assumeno", "badpkg"],
+            &["remove", "--assumeno", "--", "badpkg"],
             Err(BackendError::Unavailable {
                 program: "dnf".to_string(),
             }),
         );
 
-        let backend = DnfBackend::new(mock_runner);
+        let backend = test_backend(mock_runner);
         let pkg = Package {
             id: "badpkg".to_string(),
             name: "badpkg".to_string(),
@@ -842,7 +887,7 @@ Transaction Summary:
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "pkexec",
-            &["dnf", "remove", "-y", "pkg1"],
+            &["dnf", "remove", "-y", "--", "pkg1"],
             Ok(CommandOutput {
                 status: 0,
                 stdout: "Removing pkg1\nComplete!\n".to_string(),
@@ -850,7 +895,7 @@ Transaction Summary:
             }),
         );
 
-        let backend = DnfBackend::new(mock_runner);
+        let backend = test_backend(mock_runner);
         let pkg = Package {
             id: "pkg1".to_string(),
             name: "pkg1".to_string(),
@@ -871,13 +916,15 @@ Transaction Summary:
         assert!(
             backend
                 .uninstall_with_logs(&pkg, &|line| {
-                    logs.lock().unwrap().push(line.to_string());
+                    logs.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(line.to_string());
                 })
                 .is_ok()
         );
 
         assert_eq!(
-            *logs.lock().unwrap(),
+            *logs.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
             vec!["Removing pkg1".to_string(), "Complete!".to_string()]
         );
     }

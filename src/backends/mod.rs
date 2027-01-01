@@ -83,8 +83,12 @@ pub trait Backend: Send + Sync {
 pub fn get_all_backends() -> Vec<Arc<dyn Backend>> {
     let runner = Arc::new(SystemCommandRunner);
     vec![
-        Arc::new(flatpak::FlatpakBackend::new(runner.clone())),
-        Arc::new(cargo::CargoBackend::new(runner.clone())),
+        Arc::new(flatpak::FlatpakBackend::new(
+            Arc::clone(&runner) as Arc<dyn runner::CommandRunner>
+        )),
+        Arc::new(cargo::CargoBackend::new(
+            Arc::clone(&runner) as Arc<dyn runner::CommandRunner>
+        )),
         Arc::new(dnf::DnfBackend::new(runner)),
     ]
 }
@@ -114,19 +118,13 @@ mod tests {
             status: 101,
             stderr: "fatal error\n".to_string(),
         };
-        assert_eq!(
-            e2.to_string(),
-            "Command 'cargo' failed with status 101: fatal error"
-        );
+        assert_eq!(e2.to_string(), "Command 'cargo' failed with status 101: fatal error");
 
         let e3 = BackendError::Parse {
             backend: PackageManager::Flatpak,
             detail: "invalid columns".to_string(),
         };
-        assert_eq!(
-            e3.to_string(),
-            "Failed to parse Flatpak output: invalid columns"
-        );
+        assert_eq!(e3.to_string(), "Failed to parse Flatpak output: invalid columns");
 
         let e4 = BackendError::Io {
             detail: "permission denied".to_string(),

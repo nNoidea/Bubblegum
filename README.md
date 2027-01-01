@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icon.png" width="256" height="256" alt="niri-bar icon" />
+  <img src="assets/icon.png" width="256" height="256" alt="Bubblegum icon" />
 </div>
 
 # Bubblegum

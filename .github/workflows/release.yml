@@ -1,0 +1,63 @@
+name: release
+
+# Publishes the binaries ci.yml built in the same run. Called by main.yml and dev.yml only.
+on:
+  workflow_call:
+    inputs:
+      channel:
+        description: '"stable" or "dev"'
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      tag:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: publish
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      CHANNEL: ${{ inputs.channel }}
+      VERSION: ${{ inputs.version }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download binary artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: bubblegum-binaries
+          path: dist
+
+      - name: Generate release notes
+        run: |
+          # Stable notes cover everything since the last stable release.
+          FILTER=()
+          if [ "$CHANNEL" = "stable" ]; then FILTER=(--exclude-pre-releases); fi
+          PREV_TAG=$(gh release list "${FILTER[@]}" --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || true)
+          echo "Previous release tag: ${PREV_TAG:-none}"
+          python3 scripts/generate_changelog.py "$PREV_TAG" "HEAD" > release_notes.md
+          cat release_notes.md
+
+      - name: Publish GitHub release
+        run: |
+          chmod +x dist/*-x86_64-linux
+          ARGS=(--title "Release $TAG")
+          if [ "$CHANNEL" = "dev" ]; then ARGS=(--title "Dev Release $TAG" --prerelease); fi
+          gh release create "$TAG" \
+            --target "$GITHUB_SHA" \
+            dist/*-x86_64-linux \
+            dist/*.tar.gz \
+            "${ARGS[@]}" \
+            --notes-file release_notes.md

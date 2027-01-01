@@ -5,6 +5,9 @@ mod cli;
 mod models;
 mod ui;
 
+#[cfg(test)]
+mod test_util;
+
 use app_state::AppState;
 use gtk4 as gtk;
 use libadwaita as adw;
@@ -17,7 +20,13 @@ fn main() -> glib::ExitCode {
         return exit_code;
     }
 
-    let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("Failed to create tokio runtime: {err}");
+            return glib::ExitCode::FAILURE;
+        }
+    };
     let _enter = rt.enter();
 
     let app = adw::Application::builder()
@@ -99,14 +108,17 @@ fn main() -> glib::ExitCode {
             }
             ",
         );
-        gtk::style_context_add_provider_for_display(
-            &gtk::gdk::Display::default().unwrap(),
-            &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
+        if let Some(display) = gtk::gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        }
     });
 
     app.connect_activate(move |app| {
+        // Launching Bubblegum again activates the running instance: reuse its window.
+        if let Some(window) = app.active_window() {
+            window.present();
+            return;
+        }
         ui::build_window(app, state.clone());
     });
     app.run()

@@ -57,11 +57,7 @@ where
 }
 
 pub fn run_cli() -> Option<glib::ExitCode> {
-    run_cli_from(
-        std::env::args().skip(1),
-        &mut std::io::stdout(),
-        &mut std::io::stderr(),
-    )
+    run_cli_from(std::env::args().skip(1), &mut std::io::stdout(), &mut std::io::stderr())
 }
 
 #[cfg(test)]
@@ -159,9 +155,6 @@ mod tests {
 
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        assert_eq!(
-            run_cli_from(Vec::<&str>::new(), &mut stdout, &mut stderr),
-            None
-        );
+        assert_eq!(run_cli_from(Vec::<&str>::new(), &mut stdout, &mut stderr), None);
     }
 }

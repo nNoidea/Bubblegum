@@ -1,0 +1,66 @@
+name: dependency-check
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'dev' || github.ref }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check Rust dependencies
+        id: deps
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            BRANCH="dev"
+          else
+            BRANCH="${GITHUB_REF_NAME}"
+          fi
+          python3 scripts/check_dependencies.py \
+            --manifest-path Cargo.toml \
+            --branch "$BRANCH" \
+            --body-out /tmp/dep-report.md \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Create or update dependency issue
+        if: steps.deps.outputs.has_updates == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TITLE: ${{ steps.deps.outputs.title }}
+        run: |
+          gh label create dependencies \
+            --color 0366d6 \
+            --description "Dependency update notifications" \
+            --force >/dev/null 2>&1 || true
+
+          EXISTING=$(gh issue list \
+            --state open \
+            --label dependencies \
+            --search '"[Deps]" in:title' \
+            --json number \
+            --jq '.[0].number // empty')
+
+          if [ -n "$EXISTING" ]; then
+            echo "Updating existing dependency issue #$EXISTING..."
+            gh issue edit "$EXISTING" --title "$TITLE" --body-file /tmp/dep-report.md
+          else
+            echo "Creating new dependency issue..."
+            gh issue create --title "$TITLE" --label dependencies --body-file /tmp/dep-report.md
+          fi
