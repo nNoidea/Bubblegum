@@ -127,6 +127,10 @@ fn main() -> glib::ExitCode {
     });
 
     app.connect_activate(move |app| {
+        if let Some(window) = app.active_window() {
+            window.present();
+            return;
+        }
         ui::build_window(app, state.clone());
     });
     app.run()

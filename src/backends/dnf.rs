@@ -109,25 +109,18 @@ fn build_dnf_package(
     icon_map: &HashMap<String, String>,
 ) -> Package {
     let pkg_lower = pkg_name.to_lowercase();
-    let mut icon_name = pkg_name.clone();
-    let mut is_gui = false;
-
-    if let Some(exact_icon) = icon_map.get(&pkg_lower) {
-        if !exact_icon.is_empty() {
-            icon_name.clone_from(exact_icon);
-        }
-        is_gui = true;
-    } else {
-        for (stem, icon) in icon_map {
-            if stem.split('.').any(|part| part == pkg_lower) {
-                if !icon.is_empty() {
-                    icon_name.clone_from(icon);
-                }
-                is_gui = true;
-                break;
-            }
-        }
-    }
+    let matched = icon_map.get(&pkg_lower).or_else(|| {
+        icon_map
+            .iter()
+            .filter(|(stem, _)| stem.split('.').any(|part| part == pkg_lower))
+            .min_by(|a, b| a.0.cmp(b.0))
+            .map(|(_, icon)| icon)
+    });
+    let (icon_name, is_gui) = match matched {
+        Some(icon) if !icon.is_empty() => (icon.clone(), true),
+        Some(_) => (pkg_name.clone(), true),
+        None => (pkg_name.clone(), false),
+    };
 
     let summary = if summary_raw.is_empty() {
         None
@@ -280,9 +273,10 @@ pub fn parse_dnf_remove_simulation(stdout: &str, target_pkg: &str) -> Vec<String
             continue;
         }
 
-        if trimmed.starts_with("Removing:")
-            || trimmed.starts_with("Removing dependent packages:")
-            || trimmed.starts_with("Removing unused dependencies:")
+        // Exact matches only: the transaction summary has lines like "Removing: 4 packages".
+        if trimmed == "Removing:"
+            || trimmed == "Removing dependent packages:"
+            || trimmed == "Removing unused dependencies:"
         {
             in_removing_section = true;
             continue;
@@ -305,8 +299,9 @@ pub fn parse_dnf_remove_simulation(stdout: &str, target_pkg: &str) -> Vec<String
                 continue;
             }
             if let Some(pkg_name) = trimmed.split_whitespace().next() {
-                let is_target = pkg_name == target_pkg || target_pkg.starts_with(&format!("{pkg_name}-"));
-                if !is_target {
+                // First column is the bare package name; only an exact match is the target itself
+                // (a prefix match would hide e.g. `python3` when removing `python3-foo`).
+                if pkg_name != target_pkg {
                     packages.push(pkg_name.to_string());
                 }
             }
@@ -364,7 +359,7 @@ impl Backend for DnfBackend {
 
         let output = self
             .runner
-            .run_command("dnf", &["remove", "--assumeno", pkg_identifier])?;
+            .run_command("dnf", &["remove", "--assumeno", "--", pkg_identifier])?;
 
         if output.status != 0 && !is_valid_dnf_simulation_abort(&output.stdout, &output.stderr) {
             let detail = if !output.stderr.trim().is_empty() {
@@ -383,7 +378,7 @@ impl Backend for DnfBackend {
     }
 
     fn uninstall(&self, package: &Package) -> Result<(), BackendError> {
-        self.runner.run("pkexec", &["dnf", "remove", "-y", &package.id])?;
+        self.runner.run("pkexec", &["dnf", "remove", "-y", "--", &package.id])?;
         Ok(())
     }
 
@@ -393,7 +388,7 @@ impl Backend for DnfBackend {
         on_line: &(dyn Fn(&str) + Send + Sync),
     ) -> Result<(), BackendError> {
         self.runner
-            .run_streaming("pkexec", &["dnf", "remove", "-y", &package.id], on_line)?;
+            .run_streaming("pkexec", &["dnf", "remove", "-y", "--", &package.id], on_line)?;
         Ok(())
     }
 }
@@ -614,7 +609,7 @@ enabled=0
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "pkexec",
-            &["dnf", "remove", "-y", "firefox-134.0.2-1.fc41.x86_64"],
+            &["dnf", "remove", "-y", "--", "firefox-134.0.2-1.fc41.x86_64"],
             Ok(CommandOutput {
                 status: 0,
                 stdout: "Removed".to_string(),
@@ -643,7 +638,10 @@ enabled=0
         let calls = mock_runner.get_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "pkexec");
-        assert_eq!(calls[0].1, vec!["dnf", "remove", "-y", "firefox-134.0.2-1.fc41.x86_64"]);
+        assert_eq!(
+            calls[0].1,
+            vec!["dnf", "remove", "-y", "--", "firefox-134.0.2-1.fc41.x86_64"]
+        );
     }
 
     #[test]
@@ -651,7 +649,7 @@ enabled=0
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "pkexec",
-            &["dnf", "remove", "-y", "some-pkg"],
+            &["dnf", "remove", "-y", "--", "some-pkg"],
             Err(BackendError::CommandFailed {
                 program: "pkexec".to_string(),
                 status: 1,
@@ -762,11 +760,42 @@ Transaction Summary:
     }
 
     #[test]
+    fn test_parse_dnf_remove_simulation_keeps_prefix_named_packages_and_ignores_summary() {
+        let sample = r#"
+Removing:
+ python3-foo                 x86_64 1.0-1.fc44                          updates      1.0 MiB
+Removing dependent packages:
+ python3                     x86_64 3.13-1.fc44                         updates     10.0 MiB
+
+Transaction Summary:
+ Removing:          2 packages
+ Total size:        11 MiB
+"#;
+        let pkgs = parse_dnf_remove_simulation(sample, "python3-foo");
+        assert_eq!(pkgs, vec!["python3".to_string()]);
+    }
+
+    #[test]
+    fn test_dnf_icon_resolution_is_deterministic() {
+        let mut icon_map = HashMap::new();
+        icon_map.insert("org.z.myapp".to_string(), "icon-z".to_string());
+        icon_map.insert("org.a.myapp".to_string(), "icon-a".to_string());
+        icon_map.insert("org.m.myapp".to_string(), "icon-m".to_string());
+
+        let stdout = "myapp\t1.0\t1.fc44\tx86_64\tfedora\tTest app\t1048576\t1700000000\tuser\n";
+        for _ in 0..20 {
+            let pkgs = parse_dnf_repoquery_output(stdout, &icon_map);
+            assert_eq!(pkgs.len(), 1);
+            assert_eq!(pkgs[0].icon.as_deref(), Some("icon-a"));
+        }
+    }
+
+    #[test]
     fn test_dnf_backend_check_uninstall_impact_success() {
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "dnf",
-            &["remove", "--assumeno", "f3d-3.5.0.x86_64"],
+            &["remove", "--assumeno", "--", "f3d-3.5.0.x86_64"],
             Ok(CommandOutput {
                 status: 1,
                 stdout: r#"
@@ -810,7 +839,7 @@ Transaction Summary:
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "dnf",
-            &["remove", "--assumeno", "protected-pkg"],
+            &["remove", "--assumeno", "--", "protected-pkg"],
             Ok(CommandOutput {
                 status: 1,
                 stdout: String::new(),
@@ -856,7 +885,7 @@ Transaction Summary:
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "dnf",
-            &["remove", "--assumeno", "badpkg"],
+            &["remove", "--assumeno", "--", "badpkg"],
             Err(BackendError::Unavailable {
                 program: "dnf".to_string(),
             }),
@@ -887,7 +916,7 @@ Transaction Summary:
         let mock_runner = Arc::new(MockCommandRunner::new());
         mock_runner.set_response(
             "pkexec",
-            &["dnf", "remove", "-y", "pkg1"],
+            &["dnf", "remove", "-y", "--", "pkg1"],
             Ok(CommandOutput {
                 status: 0,
                 stdout: "Removing pkg1\nComplete!\n".to_string(),

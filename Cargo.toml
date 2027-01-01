@@ -1,6 +1,6 @@
 [package]
 name = "bubblegum"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 description = "A unified package manager GUI for DNF, Flatpak, and Cargo"
 license = "GPL-3.0-or-later"

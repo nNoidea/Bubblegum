@@ -19,10 +19,11 @@ fn lock_mutex<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn show_toast(overlay: &adw::ToastOverlay, active_toast: &Rc<RefCell<Option<adw::Toast>>>, toast: adw::Toast) {
-    if let Some(prev) = active_toast.borrow_mut().take() {
+    // Release the borrow before dismissing: dismiss() can emit signals that touch `active_toast`.
+    let previous = active_toast.borrow_mut().replace(toast.clone());
+    if let Some(prev) = previous {
         prev.dismiss();
     }
-    *active_toast.borrow_mut() = Some(toast.clone());
     overlay.add_toast(toast);
 }
 
@@ -30,6 +31,7 @@ thread_local! {
     static INJECTED_COLORS: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
     static GLOBAL_PROVIDER: gtk::CssProvider = gtk::CssProvider::new();
     static GLOBAL_CSS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static FUZZY_MATCHER: SkimMatcherV2 = SkimMatcherV2::default();
     static PROVIDER_ATTACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -460,7 +462,7 @@ pub fn open_uninstall_log_dialog(
         .build();
 
     let pkg_info_label = gtk::Label::builder()
-        .label(format!("{} v{}", pkg.name, pkg.version))
+        .label(format_name_and_version(&pkg.name, &pkg.version))
         .css_classes(vec!["title-4".to_string()])
         .halign(gtk::Align::Start)
         .hexpand(true)
@@ -554,30 +556,14 @@ pub fn open_uninstall_log_dialog(
     ));
 
     let refresh_btn_clone = refresh_btn.cloned();
-    let already_refreshed = Rc::new(RefCell::new(false));
-    let trigger_refresh = move || {
-        if *already_refreshed.borrow() {
-            return;
-        }
-        *already_refreshed.borrow_mut() = true;
-        if let Some(btn) = &refresh_btn_clone {
-            btn.emit_clicked();
-        }
-    };
 
-    let refresh_on_ok = trigger_refresh.clone();
     ok_btn.connect_clicked(glib::clone!(
         #[weak]
         dialog,
         move |_| {
-            refresh_on_ok();
             dialog.close();
         }
     ));
-
-    dialog.connect_closed(move |_| {
-        trigger_refresh();
-    });
 
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
 
@@ -615,6 +601,11 @@ pub fn open_uninstall_log_dialog(
         if let Err(err) = result {
             let mut end_iter = text_buffer.end_iter();
             text_buffer.insert(&mut end_iter, &format!("\n[Error]: {}\n", err));
+        }
+
+        // Refresh only once the uninstall has finished, even if the dialog was closed early.
+        if let Some(btn) = &refresh_btn_clone {
+            btn.emit_clicked();
         }
     });
 }
@@ -1420,12 +1411,15 @@ fn build_repositories_page(
     pref_page.upcast()
 }
 
+pub fn format_name_and_version(name: &str, version: &str) -> String {
+    format!("{} v{}", name, version.strip_prefix('v').unwrap_or(version))
+}
+
 pub fn package_matches_query(pkg: &Package, query: &str) -> bool {
     let q = query.trim();
     if q.is_empty() {
         return true;
     }
-    let matcher = SkimMatcherV2::default();
     let search_text = format!(
         "{} {} {} {}",
         pkg.name,
@@ -1433,7 +1427,7 @@ pub fn package_matches_query(pkg: &Package, query: &str) -> bool {
         pkg.version,
         pkg.source.as_deref().unwrap_or("")
     );
-    matcher.fuzzy_match(&search_text, q).is_some()
+    FUZZY_MATCHER.with(|matcher| matcher.fuzzy_match(&search_text, q).is_some())
 }
 
 #[cfg(test)]
@@ -1558,6 +1552,12 @@ mod tests {
         );
         assert!(err_body.contains("Warning: Could not preview dependent packages"));
         assert!(err_body.contains("protected package"));
+    }
+
+    #[test]
+    fn test_format_name_and_version() {
+        assert_eq!(format_name_and_version("ripgrep", "v14.1.0"), "ripgrep v14.1.0");
+        assert_eq!(format_name_and_version("firefox", "134.0"), "firefox v134.0");
     }
 
     #[test]
