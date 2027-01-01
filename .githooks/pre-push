@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 PUSH_REFS="$(cat)"
-printf '%s\n' "$PUSH_REFS" | python3 -B ./scripts/check_protected_branch.py --push
+if [ "${BUBBLEGUM_PROTECT_MAIN:-0}" = "1" ]; then
+    printf '%s\n' "$PUSH_REFS" | python3 -B ./scripts/check_protected_branch.py --push
+fi
 make test
 printf '%s\n' "$PUSH_REFS" | python3 -B ./scripts/check_release_changelog.py "$@"

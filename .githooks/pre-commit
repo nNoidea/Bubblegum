@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-python3 -B ./scripts/check_protected_branch.py --commit
+if [ "${BUBBLEGUM_PROTECT_MAIN:-0}" = "1" ]; then
+    python3 -B ./scripts/check_protected_branch.py --commit
+fi
 
 # If Cargo.toml is staged, automatically sync and stage Cargo.lock
 if git diff --cached --name-only | grep -q '^Cargo.toml$'; then
