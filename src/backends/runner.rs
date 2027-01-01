@@ -23,7 +23,7 @@ pub struct SystemCommandRunner;
 
 impl CommandRunner for SystemCommandRunner {
     fn run_command(&self, program: &str, args: &[&str]) -> Result<CommandOutput, BackendError> {
-        let output = match Command::new(program).args(args).output() {
+        let output = match Command::new(program).args(args).env("LC_ALL", "C.UTF-8").output() {
             Ok(out) => out,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(BackendError::Unavailable {
@@ -63,6 +63,7 @@ impl CommandRunner for SystemCommandRunner {
     ) -> Result<CommandOutput, BackendError> {
         let mut child = match Command::new(program)
             .args(args)
+            .env("LC_ALL", "C.UTF-8")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -117,7 +118,12 @@ impl CommandRunner for SystemCommandRunner {
             stderr_buf = t_stderr.join().unwrap_or_default();
         });
 
-        let status = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+        let status = match child.wait() {
+            Ok(s) => s.code().unwrap_or(-1),
+            Err(e) => {
+                return Err(BackendError::Io { detail: e.to_string() });
+            }
+        };
 
         if status != 0 {
             Err(BackendError::CommandFailed {
@@ -157,37 +163,23 @@ impl MockCommandRunner {
     }
 
     pub fn set_response(&self, program: &str, args: &[&str], result: Result<CommandOutput, BackendError>) {
-        let key = (program.to_string(), args.iter().map(|s| s.to_string()).collect());
-        self.responses
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, result);
+        let key = (program.to_string(), args.iter().map(|s| (*s).to_string()).collect());
+        self.responses.lock().unwrap().insert(key, result);
     }
 
     pub fn get_calls(&self) -> Vec<(String, Vec<String>)> {
-        self.calls
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.calls.lock().unwrap().clone()
     }
 }
 
 #[cfg(test)]
 impl CommandRunner for MockCommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, BackendError> {
-        let arg_vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        self.calls
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((program.to_string(), arg_vec.clone()));
+        let arg_vec: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        self.calls.lock().unwrap().push((program.to_string(), arg_vec.clone()));
 
         let key = (program.to_string(), arg_vec);
-        if let Some(res) = self
-            .responses
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-        {
+        if let Some(res) = self.responses.lock().unwrap().get(&key) {
             res.clone()
         } else {
             Err(BackendError::Unavailable {
@@ -319,16 +311,13 @@ mod tests {
         let lines = std::sync::Mutex::new(Vec::new());
         let res = runner
             .run_streaming("stream_cmd", &["arg1"], &|line| {
-                lines
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(line.to_string());
+                lines.lock().unwrap().push(line.to_string());
             })
             .unwrap();
 
         assert_eq!(res.status, 0);
         assert_eq!(
-            *lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            *lines.lock().unwrap(),
             vec!["line1".to_string(), "line2".to_string(), "err1".to_string()]
         );
     }
@@ -349,16 +338,13 @@ mod tests {
         let lines = std::sync::Mutex::new(Vec::new());
         let err = runner
             .run_streaming("stream_fail", &[], &|line| {
-                lines
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(line.to_string());
+                lines.lock().unwrap().push(line.to_string());
             })
             .unwrap_err();
 
         assert!(matches!(err, BackendError::CommandFailed { status: 2, .. }));
         assert_eq!(
-            *lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            *lines.lock().unwrap(),
             vec!["fail line 1".to_string(), "fail line 2".to_string()]
         );
     }
@@ -369,14 +355,11 @@ mod tests {
         let lines = std::sync::Mutex::new(Vec::new());
         let res = runner
             .run_streaming("sh", &["-c", "echo hello; echo world"], &|line| {
-                lines
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(line.to_string());
+                lines.lock().unwrap().push(line.to_string());
             })
             .unwrap();
         assert_eq!(res.status, 0);
-        let collected = lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let collected = lines.lock().unwrap().clone();
         assert!(collected.contains(&"hello".to_string()));
         assert!(collected.contains(&"world".to_string()));
     }
@@ -387,10 +370,7 @@ mod tests {
         let lines = std::sync::Mutex::new(Vec::new());
         let err = runner
             .run_streaming("sh", &["-c", "echo err_msg >&2; exit 42"], &|line| {
-                lines
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(line.to_string());
+                lines.lock().unwrap().push(line.to_string());
             })
             .unwrap_err();
         match err {
@@ -400,7 +380,7 @@ mod tests {
             }
             _ => panic!("Expected CommandFailed"),
         }
-        let collected = lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let collected = lines.lock().unwrap().clone();
         assert!(collected.contains(&"err_msg".to_string()));
     }
 
@@ -410,10 +390,7 @@ mod tests {
         let lines = std::sync::Mutex::new(Vec::new());
         let err = runner
             .run_streaming("nonexistent_binary_xyz_12345", &[], &|line| {
-                lines
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(line.to_string());
+                lines.lock().unwrap().push(line.to_string());
             })
             .unwrap_err();
         assert_eq!(
@@ -456,5 +433,12 @@ mod tests {
         assert_eq!(out.status, 1);
         assert!(out.stdout.contains("out_msg"));
         assert!(out.stderr.contains("err_msg"));
+    }
+
+    #[test]
+    fn test_system_runner_pins_c_utf8_locale() {
+        let runner = SystemCommandRunner;
+        let out = runner.run("sh", &["-c", "printf '%s' \"$LC_ALL\""]).unwrap();
+        assert_eq!(out.stdout, "C.UTF-8");
     }
 }

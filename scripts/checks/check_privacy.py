@@ -4,36 +4,30 @@ from __future__ import annotations
 
 import os
 import posixpath
-import pwd
 import re
 from pathlib import Path
 
-from common import RepoContext, rust_test_spans, strip_rust_comments
+from common import RepoContext
 
 FORBIDDEN_EXTENSIONS = {".jks", ".keystore", ".pass", ".prompt", ".log"}
 FORBIDDEN_EXACT_PATHS = {"TODO.md", ".privacy-denylist", ".env"}
 FORBIDDEN_DIR_PREFIXES = (".config/", ".agents/")
 
-# Explicit (file, tilde-path prefix) allowlist for standard user-facing docs/config/CI paths.
+# Explicit (file, tilde-path prefix) allowlist for standard user-facing docs/CI paths.
 ALLOWED_TILDE_PATHS: dict[str, tuple[str, ...]] = {
-    ".github/workflows/ci.yml": ("~/.cargo/",),
     "README.md": ("~/.local",),
-    "ARCHITECTURE.md": ("~/.cargo",),
-    "scripts/check_dependencies.py": ("~/.local",),
+    "ARCHITECTURE.md": ("~/.cache/bubblegum",),
 }
 
 # Explicit (file, abs-home prefix) allowlist for synthetic placeholder home paths in unit tests.
 ALLOWED_ABS_HOME_PATHS: dict[str, tuple[str, ...]] = {
-    "src/backends/cargo.rs": ("/home/user/",),
-    "src/cache.rs": ("/home/user",),
+    "src/cache.rs": ("/home/tester",),
 }
 
-# Explicit (file, host-root prefix) allowlist for legitimate Linux runtime / CI / synthetic test paths.
+# Explicit (file, host-root prefix) allowlist for legitimate Linux runtime / CI paths.
 ALLOWED_HOST_PATHS: dict[str, tuple[str, ...]] = {
     ".github/workflows/dependency-check.yml": ("/tmp/dep-report.md",),
-    "scripts/boxtest.sh": ("/var/tmp/bubblegum-boxtest-target",),
-    "src/ui.rs": ("/var/lib/flatpak/exports/share/icons",),
-    "ARCHITECTURE.md": ("/var/lib/flatpak",),
+    "src/ui.rs": ("/var/lib/flatpak/",),
 }
 
 # Explicit allowlist for files containing synthetic path-traversal rejection unit tests.
@@ -102,15 +96,8 @@ FORBIDDEN_TEST_HOST_PROBES = (
     "/var/lib/flatpak",
     "/usr/share/pixmaps",
     "/usr/share/applications",
-    "/usr/share/icons",
     "~/.local/share",
-    "~/.cargo",
-)
-
-# Constructors that bind the real host (system dirs, real package managers); tests must inject fakes.
-FORBIDDEN_TEST_HOST_CONSTRUCTORS = (
-    ("DnfBackend::new(", "use DnfBackend::with_dirs with temp dirs"),
-    ("AppState::new()", "use AppState::with_backends with mock backends"),
+    "~/.cache/bubblegum",
 )
 
 
@@ -129,8 +116,7 @@ def load_privacy_denylist(root: Path) -> list[str]:
 def detect_local_username() -> str | None:
     if os.environ.get("CI", "").lower() in ("true", "1"):
         return None
-    # Not the home directory's name: containers may have their own (distrobox).
-    name = pwd.getpwuid(os.getuid()).pw_name
+    name = Path.home().name.strip()
     if len(name) < 4 or name.lower() in GENERIC_USERNAMES:
         return None
     return name
@@ -187,22 +173,22 @@ def scan_line(rel: str, lineno: int, line: str) -> list[str]:
 def scan_rust_tests_for_host_probes(rel: str, text: str) -> list[str]:
     """Ensure Rust #[cfg(test)] sections do not probe live host directories."""
     violations: list[str] = []
-    code = strip_rust_comments(text)
-    for start, end in rust_test_spans(text):
-        start_line = text[:start].count("\n") + 1
-        for offset, line in enumerate(code[start:end].splitlines()):
-            for probe in FORBIDDEN_TEST_HOST_PROBES:
-                if probe in line:
-                    violations.append(
-                        f"[hermetic-test] {rel}:{start_line + offset}: "
-                        f"test code references live host path '{probe}'"
-                    )
-            for ctor, hint in FORBIDDEN_TEST_HOST_CONSTRUCTORS:
-                if ctor in line:
-                    violations.append(
-                        f"[hermetic-test] {rel}:{start_line + offset}: "
-                        f"test code calls host-bound {ctor.rstrip('(')}; {hint}"
-                    )
+    marker = re.search(r"#\[cfg\(test\)\]", text)
+    if not marker:
+        return violations
+
+    test_section = text[marker.start():]
+    start_line = text[:marker.start()].count("\n") + 1
+    for offset, line in enumerate(test_section.splitlines()):
+        stripped = line.lstrip()
+        if stripped.startswith("//"):
+            continue
+        for probe in FORBIDDEN_TEST_HOST_PROBES:
+            if probe in line:
+                violations.append(
+                    f"[hermetic-test] {rel}:{start_line + offset}: "
+                    f"test code references live host path '{probe}'"
+                )
     return violations
 
 

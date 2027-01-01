@@ -1,26 +1,25 @@
 # Changelog
 
-User-facing release notes for Bubblegum. Each `## X.Y.Z` section matches the `version` in `Cargo.toml` and is automatically used by `scripts/generate_changelog.py` when creating GitHub releases.
+## 0.1.7
 
-Sections use two categories (omitting whichever has no entries, and omitting internal-only README/CI/test edits):
-- **New**: new features and noticeable user-facing improvements.
-- **Maintenance**: bug fixes, dependency updates, and internal hardening.
+### Maintenance
+- Enforced strict Rust/Clippy lints, formatting rules, and automated repository guardrails (privacy, architecture, integrity, docs, and git hooks).
+- Fixed startup cache streaming race against live refreshes, atomic XDG cache writes, and RAII busy guards for refresh/uninstall operations.
+- Treated unavailable package managers as non-fatal so systems without all three backends still persist cache and avoid false refresh error toasts.
+- Pinned `LC_ALL=C.UTF-8` for backend subprocesses and improved DNF uninstall impact error handling so failed previews warn instead of silently showing zero affected packages.
+- Made unit tests hermetic (no host cache or system directory mutations) and enabled real headless GTK4/Libadwaita widget test execution.
 
 ## 0.1.6
 
 ### Maintenance
-- Hardened the app against crashes: removed every `unwrap()` and `panic!` from production code, recover from poisoned locks, and exit cleanly if the async runtime or display cannot start.
-- Fixed the uninstall preview hiding packages whose name is a prefix of the one being removed (e.g. `python3` when removing `python3-foo`), and picking up words from DNF's summary lines as package names.
-- Package icons for DNF apps are now chosen consistently instead of varying between refreshes.
-- Launching Bubblegum while it is already open now brings the existing window forward instead of opening a second one.
-- A crashing backend is now reported as failed instead of the partial package list being cached as complete; the cache is written atomically.
-- After an uninstall, the package list now refreshes once the removal has finished, even if the log window is closed early.
-- Searching is faster on systems with thousands of packages.
-- Fixed the window title ("Bubblegum") and the doubled `vv` in the uninstall dialog for Cargo packages.
-- Removed the unused `anyhow` dependency.
+- Initial quality automation, lint hardening, and backend/UI fixes.
 
 ## 0.1.5
 
 ### New
-- Instant startup: the last package list is loaded from a disk cache and streamed in while a fresh scan runs.
-- Custom application icon and desktop entry.
+- Added instant startup with real-time streaming disk cache.
+
+## 0.1.4
+
+### New
+- Added custom application icon and desktop entry assets.

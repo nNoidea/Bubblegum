@@ -99,8 +99,8 @@ mod tests {
         assert_eq!(pkg.branch.as_deref(), Some("stable"));
         assert_eq!(pkg.scope.as_deref(), Some("system"));
 
-        let cloned = pkg;
-        assert_eq!(cloned.name, "test-pkg");
+        let cloned = pkg.clone();
+        assert_eq!(cloned, pkg);
     }
 
     #[test]
@@ -123,8 +123,8 @@ mod tests {
         assert_eq!(repo.file_path.as_deref(), Some("/etc/repo"));
         assert_eq!(repo.added_date, NaiveDate::from_ymd_opt(2026, 1, 1));
 
-        let cloned = repo;
-        assert_eq!(cloned.id, "repo-id");
+        let cloned = repo.clone();
+        assert_eq!(cloned, repo);
     }
 
     #[test]

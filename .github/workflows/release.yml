@@ -1,63 +1,129 @@
 name: release
 
-# Publishes the binaries ci.yml built in the same run. Called by main.yml and dev.yml only.
 on:
-  workflow_call:
-    inputs:
-      channel:
-        description: '"stable" or "dev"'
-        type: string
-        required: true
-      version:
-        type: string
-        required: true
-      tag:
-        type: string
-        required: true
+  push:
+    branches: [ main ]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  publish:
-    name: publish
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      CHANNEL: ${{ inputs.channel }}
-      VERSION: ${{ inputs.version }}
-      TAG: ${{ inputs.tag }}
+  gate:
+    name: gate
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+      version: ${{ steps.check.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Download binary artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: bubblegum-binaries
-          path: dist
-
-      - name: Generate release notes
+      - name: Check whether Cargo.toml version is already released
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Stable notes cover everything since the last stable release.
-          FILTER=()
-          if [ "$CHANNEL" = "stable" ]; then FILTER=(--exclude-pre-releases); fi
-          PREV_TAG=$(gh release list "${FILTER[@]}" --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || true)
-          echo "Previous release tag: ${PREV_TAG:-none}"
-          python3 scripts/generate_changelog.py "$PREV_TAG" "HEAD" > release_notes.md
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1 | tr -d '[:space:]')
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Error: Invalid version in Cargo.toml: '$VERSION' (expected X.Y.Z)" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          TAG="v${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1 || git rev-parse "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists. Skipping build/release."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release $TAG does not exist yet. Proceeding with test/build/release."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    name: test
+    needs: gate
+    if: needs.gate.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run repository guards
+        run: python3 -B ./scripts/checks/run.py
+
+      - name: Run script unit tests
+        run: python3 -B -m unittest discover -s scripts -p "test_*.py"
+
+      - name: Install system dependencies (GTK4 / Libadwaita)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev xvfb
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+
+      - name: Unit tests
+        run: GSK_RENDERER=cairo GTK_A11Y=none xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24" cargo test --all-targets --all-features --locked -- --test-threads=1
+
+  release:
+    name: release
+    needs: [ gate, test ]
+    if: needs.gate.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install system dependencies (GTK4 / Libadwaita)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Prepare binary artifact and release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${{ needs.gate.outputs.version }}"
+          cp target/release/bubblegum "bubblegum-${VERSION}-x86_64-linux"
+          PREV_TAG=$(gh release list --exclude-pre-releases --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || true)
+          python3 scripts/generate_changelog.py "$PREV_TAG" "HEAD" "$VERSION" > release_notes.md
           cat release_notes.md
 
-      - name: Publish GitHub release
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          chmod +x dist/*-x86_64-linux
-          ARGS=(--title "Release $TAG")
-          if [ "$CHANNEL" = "dev" ]; then ARGS=(--title "Dev Release $TAG" --prerelease); fi
-          gh release create "$TAG" \
+          VERSION="${{ needs.gate.outputs.version }}"
+          gh release create "v${VERSION}" \
             --target "$GITHUB_SHA" \
-            dist/*-x86_64-linux \
-            dist/*.tar.gz \
-            "${ARGS[@]}" \
-            --notes-file release_notes.md
+            --title "Release v${VERSION}" \
+            --notes-file release_notes.md \
+            "bubblegum-${VERSION}-x86_64-linux"

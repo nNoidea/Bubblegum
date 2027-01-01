@@ -81,14 +81,10 @@ pub trait Backend: Send + Sync {
 }
 
 pub fn get_all_backends() -> Vec<Arc<dyn Backend>> {
-    let runner = Arc::new(SystemCommandRunner);
+    let runner: Arc<dyn CommandRunner> = Arc::new(SystemCommandRunner);
     vec![
-        Arc::new(flatpak::FlatpakBackend::new(
-            Arc::clone(&runner) as Arc<dyn runner::CommandRunner>
-        )),
-        Arc::new(cargo::CargoBackend::new(
-            Arc::clone(&runner) as Arc<dyn runner::CommandRunner>
-        )),
+        Arc::new(flatpak::FlatpakBackend::new(Arc::clone(&runner))),
+        Arc::new(cargo::CargoBackend::new(Arc::clone(&runner))),
         Arc::new(dnf::DnfBackend::new(runner)),
     ]
 }
